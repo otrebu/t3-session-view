@@ -1,0 +1,9 @@
+# Local machine config & live session snapshots (never commit)
+config.local.json
+data/*.json
+!data/.gitkeep
+
+# OS & tooling
+.DS_Store
+node_modules/
+*.log

@@ -1,0 +1,11 @@
+{
+  "name": "t3-session-view",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local T3 Code multi-environment session tree & WebMCP prototype",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs"
+  }
+}

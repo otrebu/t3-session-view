@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>T3 Sessions</title>
+  <link rel="stylesheet" href="/shell.css" />
+  <link rel="stylesheet" href="/views/v1-outline.css" />
+  <link rel="stylesheet" href="/views/v2-graph.css" />
+  <link rel="stylesheet" href="/views/v3-columns.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="bar">
+      <div class="bar-left">
+        <span class="dot-live" id="sse-dot" title="SSE connecting"></span>
+        <span class="app-name">T3 Sessions</span>
+        <nav class="view-switcher" aria-label="Tree views">
+          <button class="seg active" data-view="v1">Outline</button>
+          <button class="seg" data-view="v2">Graph</button>
+          <button class="seg" data-view="v3">Columns</button>
+        </nav>
+      </div>
+
+      <div class="bar-right">
+        <div class="toggle-group" role="group" aria-label="Scope">
+          <button class="seg" data-filter="live">Live</button>
+          <button class="seg active" data-filter="active">Active</button>
+          <button class="seg" data-filter="all">All</button>
+        </div>
+
+        <div class="filter-anchor">
+          <button class="filter-btn" id="filter-btn" aria-expanded="false" aria-controls="filter-pop">
+            <span>Filters</span>
+            <span class="filter-badge" id="filter-badge" hidden>0</span>
+          </button>
+
+          <div class="filter-pop" id="filter-pop" hidden>
+            <div class="fp-row">
+              <span class="fp-label">Subagents</span>
+              <div class="fp-pills" data-fgroup="subagents">
+                <button class="fp-pill active" data-fval="all">All</button>
+                <button class="fp-pill" data-fval="live-only">Live only</button>
+                <button class="fp-pill" data-fval="none">Hide</button>
+              </div>
+            </div>
+
+            <div class="fp-row">
+              <span class="fp-label">Machine</span>
+              <div class="fp-pills" id="fp-machines" data-fgroup="machine">
+                <button class="fp-pill active" data-fval="all">Both</button>
+              </div>
+            </div>
+
+            <div class="fp-row">
+              <span class="fp-label">Status</span>
+              <div class="fp-pills" data-fgroup="status">
+                <button class="fp-pill active" data-fval="any">Any</button>
+                <button class="fp-pill" data-fval="running">Running</button>
+                <button class="fp-pill" data-fval="waiting">Waiting</button>
+                <button class="fp-pill" data-fval="pinned">Pinned</button>
+                <button class="fp-pill" data-fval="has-pr">PR</button>
+              </div>
+            </div>
+
+            <div class="fp-row">
+              <span class="fp-label">Updated</span>
+              <div class="fp-pills" data-fgroup="recency">
+                <button class="fp-pill active" data-fval="any">Any</button>
+                <button class="fp-pill" data-fval="1h">1h</button>
+                <button class="fp-pill" data-fval="24h">24h</button>
+                <button class="fp-pill" data-fval="7d">7d</button>
+              </div>
+            </div>
+
+            <div class="fp-foot">
+              <span class="fp-meta" id="fp-meta">—</span>
+              <button class="fp-reset" id="fp-reset" disabled>Reset</button>
+            </div>
+          </div>
+        </div>
+
+        <input
+          id="global-search"
+          class="search-box"
+          type="search"
+          placeholder="Filter… (/)"
+          autocomplete="off"
+        />
+        <span class="count-pill" id="count-pill">—</span>
+      </div>
+    </header>
+
+    <main class="stage" id="view-stage"></main>
+    <div class="toast" id="toast" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/shell.js"></script>
+</body>
+</html>

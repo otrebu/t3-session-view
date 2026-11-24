@@ -1,0 +1,9 @@
+{
+  "port": 4173,
+  "host": "127.0.0.1",
+  "t3BundleId": "com.t3tools.t3code",
+  "environmentAliases": {
+    "local-environment-id": "Local",
+    "remote-environment-id": "Remote"
+  }
+}
