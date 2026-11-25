@@ -874,6 +874,12 @@ function threadActionsButton(title) {
   return button;
 }
 
+function openThreadMenu(thread, x, y) {
+  if (!filterPop.hidden) setPopOpen(false);
+  if (!livePop.hidden) setLivePopOpen(false);
+  openCtxMenu(x, y, thread);
+}
+
 function showThreadMenu(e, x, y) {
   const el = e.target.closest('[data-thread-id]');
   if (!el) return;
@@ -881,13 +887,109 @@ function showThreadMenu(e, x, y) {
   if (!thread) return;
   e.preventDefault();
   e.stopPropagation();
-  if (!filterPop.hidden) setPopOpen(false);
-  if (!livePop.hidden) setLivePopOpen(false);
-  openCtxMenu(x, y, thread);
+  openThreadMenu(thread, x, y);
 }
-stage.addEventListener('contextmenu', (e) => showThreadMenu(e, e.clientX, e.clientY));
+
+// Touch long-press on any thread row or Graph node opens the action sheet, in every view.
+// It cancels if the finger moves past the slop, the list scrolls, or a second finger lands.
+// Android also fires a native contextmenu on long-press; whichever comes first opens the
+// sheet and the other is ignored.
+const LONG_PRESS_MS = 450;
+const LONG_PRESS_SLOP = 10;
+const touchPointers = new Set();
+let longPress = null; // { pointerId, x, y, envId, threadId, timer, fired }
+let swallowClickUntil = 0;
+
+function cancelLongPress() {
+  if (!longPress) return;
+  clearTimeout(longPress.timer);
+  longPress = null;
+}
+
+// Tells the active view a long-press took over, so the Graph stops panning under the sheet.
+function announceLongPress(lp) {
+  stage.dispatchEvent(new CustomEvent('t3:thread-longpress', {
+    detail: { environmentId: lp.envId, threadId: lp.threadId },
+  }));
+}
+
+function fireLongPress(lp) {
+  lp.fired = true;
+  const thread = findThreadByIds(lp.envId, lp.threadId);
+  if (!thread) return;
+  announceLongPress(lp);
+  try { navigator.vibrate?.(8); } catch { /* haptics are optional */ }
+  openThreadMenu(thread, lp.x, lp.y);
+}
+
+stage.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse') return;
+  if (e.isPrimary) touchPointers.clear();
+  touchPointers.add(e.pointerId);
+  cancelLongPress();
+  if (touchPointers.size > 1) return;
+  const el = e.target.closest('[data-thread-id]');
+  if (!el || e.target.closest('button, a, input, textarea, select')) return;
+  const lp = {
+    pointerId: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+    envId: el.dataset.envId,
+    threadId: el.dataset.threadId,
+    fired: false,
+    timer: 0,
+  };
+  lp.timer = setTimeout(() => {
+    if (longPress === lp) fireLongPress(lp);
+  }, LONG_PRESS_MS);
+  longPress = lp;
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (!longPress || longPress.fired || e.pointerId !== longPress.pointerId) return;
+  if (Math.hypot(e.clientX - longPress.x, e.clientY - longPress.y) > LONG_PRESS_SLOP) cancelLongPress();
+});
+
+function endLongPressPointer(e) {
+  touchPointers.delete(e.pointerId);
+  if (!longPress || e.pointerId !== longPress.pointerId) return;
+  if (longPress.fired) swallowClickUntil = performance.now() + 500;
+  cancelLongPress();
+}
+window.addEventListener('pointerup', endLongPressPointer);
+window.addEventListener('pointercancel', endLongPressPointer);
+
+// The lift click can land anywhere, including on a sheet item that slid in under the
+// finger, so swallow it wherever it lands. Any new press ends the window, so a real tap
+// on the sheet always goes through.
+window.addEventListener('pointerdown', () => { swallowClickUntil = 0; }, true);
+window.addEventListener('click', (e) => {
+  if (!e.isTrusted || performance.now() >= swallowClickUntil) return;
+  swallowClickUntil = 0;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
+// Once a long-press has opened the sheet, a late native contextmenu can land on the sheet
+// itself (it slides in under the finger), so drop it wherever it lands.
+window.addEventListener('contextmenu', (e) => {
+  if (!longPress?.fired && performance.now() >= swallowClickUntil) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
+stage.addEventListener('contextmenu', (e) => {
+  if (longPress) {
+    // The native long-press beat our timer: let it open the sheet, then treat it as fired.
+    clearTimeout(longPress.timer);
+    longPress.fired = true;
+    announceLongPress(longPress);
+  }
+  showThreadMenu(e, e.clientX, e.clientY);
+});
 
 stage.addEventListener('scroll', () => {
+  cancelLongPress();
   if (!ctxMenu.hidden) closeCtxMenu();
 }, true);
 

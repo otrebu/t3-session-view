@@ -8,7 +8,8 @@ A lightweight, zero-dependency local web app for watching and steering **T3 Code
 
 - **3 switchable tree views** (`1` Outline · `2` Spatial Graph · `3` Finder Miller Columns)
 - **Live data, LLM-free**: an MCP client polls T3 Code for every machine, and an optional push feed makes the local machine instant
-- **Thread actions** (right-click or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
+- **Touch controls**: in Graph, drag to pan, pinch to zoom, double-tap a node to fit its branch (again to fit all), double-tap empty canvas to fit all (again to zoom in there), and two-finger tap to fit all. In every view, long-press a thread for its actions.
+- **Thread actions** (right-click, long-press, or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
 - **Open links** in the connection menu selects Desktop, Web, or Host. Phones default to Web.
 - **Fast filtering** (`Live` / `Active` / `All`, a compact `Filters` popover (`f`) for Subagents, Machine, Status and Recency, and `/` search)
 - **WebMCP tool registry** (`navigator.modelContext` when available + `window.__webmcp` bridge)

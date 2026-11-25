@@ -628,6 +628,15 @@ html, body {
   .fp-pill, .fp-action, .fp-reset { min-height: 36px; }
 }
 
+/* Long-press on a thread opens its actions, so don't start a text selection or callout. */
+@media (hover: none) and (pointer: coarse) {
+  .stage [data-thread-id] {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
 @media (max-width: 768px), (any-pointer: coarse) {
   .search-box, .modal-input { font-size: 16px; }
   .thread-actions {

@@ -22,6 +22,57 @@ const MIN_SCALE = 0.18;
 const MAX_SCALE = 2.2;
 const FIT_PAD = 44;
 
+// Touch gesture tuning
+const MOUSE_SLOP = 4; // px before a mouse press becomes a pan
+const TOUCH_SLOP = 9; // px before a finger becomes a pan or pinch (absorbs tap jitter)
+const TAP_MAX_MS = 440; // longest press that still counts as a tap (long-press opens actions at 450)
+const TWO_FINGER_TAP_MAX_MS = 420;
+const DOUBLE_TAP_MS = 290; // window for the second tap; also the touch single-tap delay
+const DOUBLE_TAP_DIST = 36; // px between the two taps of a double-tap
+const DOUBLE_TAP_ZOOM = 2;
+const CAMERA_ANIM_MS = 340;
+
+/**
+ * Camera between `from` and `to` at progress t (0..1). Scale moves geometrically
+ * around the one screen point both cameras agree on, so a zoom about an anchor
+ * keeps that anchor still and a fit glides instead of swinging.
+ */
+export function interpolateCamera(from, to, t) {
+  if (t <= 0) return { ...from };
+  if (t >= 1) return { ...to };
+  const s0 = from.scale;
+  const s1 = to.scale;
+  const logRatio = Math.log(s1 / s0);
+  if (!Number.isFinite(logRatio) || Math.abs(logRatio) < 1e-3) {
+    return {
+      scale: s0 + (s1 - s0) * t,
+      tx: from.tx + (to.tx - from.tx) * t,
+      ty: from.ty + (to.ty - from.ty) * t,
+    };
+  }
+  const scale = s0 * Math.exp(logRatio * t);
+  const px = (from.tx * s1 - to.tx * s0) / (s1 - s0);
+  const py = (from.ty * s1 - to.ty * s0) / (s1 - s0);
+  const k = scale / s0;
+  return { scale, tx: px - (px - from.tx) * k, ty: py - (py - from.ty) * k };
+}
+
+/** What a finished touch gesture was: 'tap', 'two-finger-tap', or null. */
+export function classifyGesture(g, now) {
+  if (!g || g.cancelled || g.moved) return null;
+  const dur = now - g.startTime;
+  if (g.maxPointers === 1 && dur <= TAP_MAX_MS) return 'tap';
+  if (g.maxPointers === 2 && dur <= TWO_FINGER_TAP_MAX_MS) return 'two-finger-tap';
+  return null;
+}
+
+/** Whether `next` completes a double-tap begun by `prev` (same target, close in time and place). */
+export function isDoubleTap(prev, next) {
+  if (!prev || !next || prev.key !== next.key) return false;
+  if (next.downTime - prev.time > DOUBLE_TAP_MS) return false;
+  return Math.hypot(next.x - prev.x, next.y - prev.y) <= DOUBLE_TAP_DIST;
+}
+
 const STATUS_RANK = {
   running: 0,
   waiting: 1,
@@ -566,7 +617,9 @@ export default {
     let lastFilterSig = filterSignature(currentData);
     let focusedNodeKey = null;
     let hasFittedOnce = false;
-    let animTimer = null;
+    const shown = { ...cam }; // camera currently painted (differs from `cam` mid-tween)
+    let tween = null;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     let peekTimer = null;
     let peekedEl = null;
 
@@ -628,27 +681,68 @@ export default {
 
     // Indexed DOM references for fast hover highlighting
     let nodeElMap = new Map();
+    let nodeActions = new Map(); // node key -> single tap/click action
     let edgeEntries = [];
     let crossEntries = [];
 
-    function applyTransform(animate = false) {
-      if (animate) {
-        world.classList.add('v2-animating');
-        clearTimeout(animTimer);
-        animTimer = setTimeout(() => world.classList.remove('v2-animating'), 340);
-      } else {
-        world.classList.remove('v2-animating');
-      }
-      world.style.transform = `translate3d(${cam.tx}px, ${cam.ty}px, 0) scale(${cam.scale})`;
+    function paint(c) {
+      world.style.transform = `translate3d(${c.tx}px, ${c.ty}px, 0) scale(${c.scale})`;
       // Parallax dot grid with camera
-      const dotSize = Math.max(12, Math.min(48, 24 * cam.scale));
+      const dotSize = Math.max(12, Math.min(48, 24 * c.scale));
       root.style.backgroundSize = `${dotSize}px ${dotSize}px`;
-      root.style.backgroundPosition = `${cam.tx % dotSize}px ${cam.ty % dotSize}px`;
+      root.style.backgroundPosition = `${c.tx % dotSize}px ${c.ty % dotSize}px`;
+      shown.tx = c.tx;
+      shown.ty = c.ty;
+      shown.scale = c.scale;
     }
 
-    function fitToBounds(bounds, { animate = true, maxScale = 1.08, padX = FIT_PAD, padY = FIT_PAD } = {}) {
+    // Stop a camera glide. By default the camera stays where it is on screen,
+    // so a pan or pinch that interrupts it continues without a jump.
+    function stopTween({ adopt = true } = {}) {
+      if (!tween) return;
+      cancelAnimationFrame(tween.raf);
+      tween = null;
+      if (adopt) {
+        cam.tx = shown.tx;
+        cam.ty = shown.ty;
+        cam.scale = shown.scale;
+      }
+    }
+
+    // `cam` is always the target. With animate, glide the painted camera to it.
+    function applyTransform(animate = false) {
+      if (!animate || reduceMotion?.matches) {
+        stopTween({ adopt: false });
+        paint(cam);
+        return;
+      }
+      stopTween({ adopt: false });
+      const from = { ...shown };
+      const to = { ...cam };
+      const start = performance.now();
+      const tw = { raf: 0 };
+      const step = (now) => {
+        if (tween !== tw) return;
+        const t = Math.min(1, (now - start) / CAMERA_ANIM_MS);
+        paint(interpolateCamera(from, to, 1 - (1 - t) ** 3));
+        if (t < 1) tw.raf = requestAnimationFrame(step);
+        else tween = null;
+      };
+      tween = tw;
+      tw.raf = requestAnimationFrame(step);
+    }
+
+    const FIT_ALL_OPTS = { maxScale: 1.06, padX: FIT_PAD, padY: FIT_PAD };
+
+    function nodeFitOpts(node) {
+      const maxScale = node.kind === 'thread' && !node.visibleChildren?.length ? 1.18 : 1.12;
+      return { maxScale, padX: 56, padY: 64 };
+    }
+
+    // Camera that fits `bounds` in the viewport, or null before layout.
+    function computeFit(bounds, { maxScale = 1.08, padX = FIT_PAD, padY = FIT_PAD } = {}) {
       const rect = root.getBoundingClientRect();
-      if (rect.width < 10 || rect.height < 10) return;
+      if (rect.width < 10 || rect.height < 10) return null;
 
       const compact = rect.width <= 768;
       const availW = Math.max(80, rect.width - (compact ? Math.min(padX, 16) : padX) * 2);
@@ -662,12 +756,33 @@ export default {
       const scale = Math.max(minimumZoom, Math.min(maxScale, availW / contentW, availH / contentH));
       const tx = (rect.width - contentW * scale) / 2 - bounds.minX * scale;
       const ty = (rect.height - contentH * scale) / 2 - bounds.minY * scale;
+      return { scale, tx, ty };
+    }
 
-      cam.scale = scale;
-      cam.tx = tx;
-      cam.ty = ty;
+    function fitToBounds(bounds, { animate = true, ...opts } = {}) {
+      const target = computeFit(bounds, opts);
+      if (!target) return;
+      cam.scale = target.scale;
+      cam.tx = target.tx;
+      cam.ty = target.ty;
       hasFittedOnce = true;
       applyTransform(animate);
+    }
+
+    // Whether the camera (or the target of a glide in progress) already shows `target`.
+    function cameraMatches(target) {
+      if (!target) return false;
+      return Math.abs(cam.scale - target.scale) <= target.scale * 0.01
+        && Math.abs(cam.tx - target.tx) <= 3
+        && Math.abs(cam.ty - target.ty) <= 3;
+    }
+
+    function isFittedAll() {
+      return Boolean(currentLayout?.visibleNodes?.length) && cameraMatches(computeFit(currentLayout.bounds, FIT_ALL_OPTS));
+    }
+
+    function isFittedToNode(node) {
+      return cameraMatches(computeFit(computeSubtreeBounds(node), nodeFitOpts(node)));
     }
 
     function computeSubtreeBounds(node) {
@@ -773,9 +888,7 @@ export default {
         const refreshed = currentLayout?.visibleNodes?.find((n) => n.key === node.key);
         if (refreshed) {
           requestAnimationFrame(() => {
-            const bounds = computeSubtreeBounds(refreshed);
-            const maxScale = refreshed.kind === 'thread' && !refreshed.visibleChildren?.length ? 1.18 : 1.12;
-            fitToBounds(bounds, { animate, maxScale, padX: 56, padY: 64 });
+            fitToBounds(computeSubtreeBounds(refreshed), { animate, ...nodeFitOpts(refreshed) });
             updateFocusVisuals();
           });
         }
@@ -783,9 +896,7 @@ export default {
       }
 
       focusedNodeKey = node.key;
-      const bounds = computeSubtreeBounds(node);
-      const maxScale = node.kind === 'thread' && !node.visibleChildren?.length ? 1.18 : 1.12;
-      fitToBounds(bounds, { animate, maxScale, padX: 56, padY: 64 });
+      fitToBounds(computeSubtreeBounds(node), { animate, ...nodeFitOpts(node) });
       updateFocusVisuals();
     }
 
@@ -795,8 +906,14 @@ export default {
         updateFocusVisuals();
         return;
       }
-      fitToBounds(currentLayout.bounds, { animate, maxScale: 1.06, padX: FIT_PAD, padY: FIT_PAD });
+      fitToBounds(currentLayout.bounds, { animate, ...FIT_ALL_OPTS });
       updateFocusVisuals();
+    }
+
+    // Double-tap on a node: fit its branch, or back out to everything if it's already fitted.
+    function toggleFitNode(node) {
+      if (isFittedToNode(node)) fitToView(true);
+      else fitToNode(node, true);
     }
 
     function zoomAround(clientX, clientY, factor, animate = false) {
@@ -902,6 +1019,7 @@ export default {
       clearPeek();
       clearHover();
       nodeElMap = new Map();
+      nodeActions = new Map();
       edgeEntries = [];
       crossEntries = [];
 
@@ -1054,6 +1172,7 @@ export default {
 
       for (const node of layout.visibleNodes) {
         const el = document.createElement('div');
+        el.dataset.key = node.key;
         el.style.left = `${node.x}px`;
         el.style.top = `${node.y}px`;
         el.style.width = `${node.w}px`;
@@ -1100,8 +1219,7 @@ export default {
             el.appendChild(pill);
           }
 
-          el.addEventListener('click', () => {
-            if (dragMoved) return;
+          nodeActions.set(node.key, () => {
             if (focusedNodeKey === node.key) {
               fitToView(true);
             } else {
@@ -1147,8 +1265,7 @@ export default {
             el.appendChild(pill);
           }
 
-          el.addEventListener('click', () => {
-            if (dragMoved) return;
+          nodeActions.set(node.key, () => {
             if (focusedNodeKey === node.key) {
               if (node.parent) fitToNode(node.parent, true);
               else fitToView(true);
@@ -1254,8 +1371,7 @@ export default {
             el.appendChild(pill);
           }
 
-          el.addEventListener('click', (ev) => {
-            if (dragMoved) return;
+          nodeActions.set(node.key, (ev = {}) => {
             if (ev.shiftKey || ev.altKey) {
               fitToNode(node, true);
               return;
@@ -1265,6 +1381,13 @@ export default {
             Promise.resolve(focusThread(node.env.environmentId, t.threadId, displayTitle)).catch(() => {});
           });
         }
+
+        // Mouse clicks act at once. Touch taps are resolved by the gesture layer
+        // below, which waits briefly so a double-tap doesn't open the thread first.
+        el.addEventListener('click', (ev) => {
+          if (dragMoved || isTouchClick()) return;
+          nodeActions.get(node.key)?.(ev);
+        });
 
         el.addEventListener('pointerenter', (e) => {
           if (e.pointerType === 'mouse' && !pointers.size) {
@@ -1286,30 +1409,167 @@ export default {
       if (shouldAutoFit || !hasFittedOnce) {
         requestAnimationFrame(() => fitToView(hasFittedOnce));
       } else {
-        applyTransform(false);
+        // A data refresh mid-glide must not cut the camera animation short.
+        if (!tween) applyTransform(false);
         updateFocusVisuals();
       }
     }
 
-    // Pan & Zoom Interaction
-    const pointers = new Map();
+    // Pan, pinch & tap interaction.
+    // Mouse: drag to pan, native click/dblclick. Touch and pen: one finger pans,
+    // two fingers pinch, and taps are classified here (tap, double-tap, two-finger tap).
+    const pointers = new Map(); // pointerId -> { x, y, sx, sy, touch }
     let dragMoved = false;
+    let gesture = null; // the press in progress, from first pointer down to last up
+    let pendingTap = null; // a touch tap waiting to see whether a second tap follows
+    let lastTouchAt = -Infinity;
+    let lastDownWasTouch = false;
+
+    const isTouchLike = (e) => e.pointerType === 'touch' || e.pointerType === 'pen';
+
+    // A click the browser synthesized from a touch tap the gesture layer already handles.
+    function isTouchClick() {
+      return lastDownWasTouch && performance.now() - lastTouchAt < 900;
+    }
+
+    // What a touch tap would act on. Buttons (⋯, toggle pill, zoom) keep their native click.
+    function tapTargetOf(target) {
+      if (target.closest('button, a, input, textarea, select')) return null;
+      const el = target.closest('.v2-node');
+      if (el?.dataset.key) return { kind: 'node', key: `node:${el.dataset.key}`, nodeKey: el.dataset.key };
+      return { kind: 'canvas', key: 'canvas' };
+    }
+
+    function clearPress() {
+      if (gesture?.pressedEl) {
+        gesture.pressedEl.classList.remove('v2-node--pressed');
+        gesture.pressedEl = null;
+      }
+    }
+
+    function cancelPendingTap() {
+      if (!pendingTap) return;
+      clearTimeout(pendingTap.timer);
+      pendingTap = null;
+    }
+
+    function runSingleTap(tap) {
+      if (tap.kind === 'node') nodeActions.get(tap.nodeKey)?.({});
+    }
+
+    function flushPendingTap() {
+      const tap = pendingTap;
+      cancelPendingTap();
+      if (tap) runSingleTap(tap);
+    }
+
+    function runDoubleTap(tap) {
+      if (tap.kind === 'node') {
+        const node = currentLayout?.visibleNodes?.find((n) => n.key === tap.nodeKey);
+        if (node) toggleFitNode(node);
+      } else if (isFittedAll()) {
+        zoomAround(tap.x, tap.y, DOUBLE_TAP_ZOOM, true);
+      } else {
+        fitToView(true);
+      }
+    }
+
+    function handleTap(g, x, y, now) {
+      const target = g.target;
+      if (!target) {
+        // A button tap: its own click handler runs; drop any earlier pending tap.
+        cancelPendingTap();
+        return;
+      }
+      const tap = { ...target, x, y, time: now, downTime: g.startTime };
+      if (pendingTap && isDoubleTap(pendingTap, tap)) {
+        cancelPendingTap();
+        runDoubleTap(tap);
+        return;
+      }
+      flushPendingTap();
+      if (target.kind === 'canvas') {
+        // A lone canvas tap does nothing, so only remember it for a possible double-tap.
+        pendingTap = tap;
+        tap.timer = setTimeout(() => { if (pendingTap === tap) pendingTap = null; }, DOUBLE_TAP_MS);
+        return;
+      }
+      pendingTap = tap;
+      // Scheduled from pointerup, so a delayed open still counts as user-initiated.
+      tap.timer = setTimeout(() => {
+        if (pendingTap !== tap) return;
+        pendingTap = null;
+        runSingleTap(tap);
+      }, DOUBLE_TAP_MS);
+    }
+
+    // Drop every tracked pointer and any gesture in progress (cancel, blur, long-press menu).
+    function resetGesture() {
+      clearPress();
+      pointers.clear();
+      gesture = null;
+      cancelPendingTap();
+      root.classList.remove('v2-dragging');
+    }
 
     const onPointerDown = (e) => {
       if (e.button !== 0 || e.target.closest('.v2-controls, .v2-crumb')) return;
-      if (!pointers.size) dragMoved = false;
-      if (e.pointerType === 'mouse' && e.target.closest('button')) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pointers.size > 1) dragMoved = true;
-      world.classList.remove('v2-animating');
+      const touch = isTouchLike(e);
+      lastDownWasTouch = touch;
+      if (touch) {
+        lastTouchAt = performance.now();
+        // The first finger of a new touch: forget fingers whose pointerup was never delivered.
+        if (e.isPrimary) {
+          for (const [id, p] of pointers) if (p.touch) pointers.delete(id);
+        }
+      }
+      if (!pointers.size) {
+        dragMoved = false;
+        clearPress();
+        gesture = null;
+      }
+      if (!touch && e.target.closest('button')) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, touch });
+      if (!gesture) {
+        gesture = {
+          startTime: performance.now(),
+          maxPointers: 0,
+          moved: false,
+          cancelled: false,
+          touch,
+          target: touch ? tapTargetOf(e.target) : null,
+          pressedEl: null,
+        };
+        // Hold the pending first tap while this press decides whether it's the second one.
+        if (pendingTap) clearTimeout(pendingTap.timer);
+        if (gesture.target?.kind === 'node') {
+          gesture.pressedEl = e.target.closest('.v2-node');
+          gesture.pressedEl?.classList.add('v2-node--pressed');
+        }
+      }
+      gesture.maxPointers = Math.max(gesture.maxPointers, pointers.size);
+      if (pointers.size > 1) {
+        dragMoved = true;
+        cancelPendingTap();
+        clearPress();
+      }
     };
 
     const onPointerMove = (e) => {
       const prev = pointers.get(e.pointerId);
       if (!prev) return;
+      if (!gesture?.moved) {
+        // Pan and pinch start only past the slop, measured from where each finger landed,
+        // so tap jitter never nudges the camera. The first move then catches up in one step.
+        const slop = prev.touch ? TOUCH_SLOP : MOUSE_SLOP;
+        if (Math.hypot(e.clientX - prev.sx, e.clientY - prev.sy) <= slop) return;
+        if (gesture) gesture.moved = true;
+        stopTween();
+        cancelPendingTap();
+        clearPress();
+      }
       const dx = e.clientX - prev.x;
       const dy = e.clientY - prev.y;
-      if (!dragMoved && Math.hypot(dx, dy) <= 4) return;
       if (!root.classList.contains('v2-dragging')) {
         root.classList.add('v2-dragging');
         clearPeek();
@@ -1326,16 +1586,54 @@ export default {
         cam.tx += dx / 2;
         cam.ty += dy / 2;
       } else if (pointers.size === 1) {
+        // Also the hand-off after a pinch: the remaining finger pans from where it is now.
         cam.tx += dx;
         cam.ty += dy;
       }
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      prev.x = e.clientX;
+      prev.y = e.clientY;
       applyTransform(false);
     };
 
-    const endDrag = (e) => {
-      if (pointers.delete(e.pointerId) && !pointers.size) root.classList.remove('v2-dragging');
+    const onPointerUp = (e) => {
+      const p = pointers.get(e.pointerId);
+      if (!p) return;
+      pointers.delete(e.pointerId);
+      const now = performance.now();
+      if (p.touch) lastTouchAt = now;
+      if (pointers.size) return;
+      root.classList.remove('v2-dragging');
+      clearPress();
+      const g = gesture;
+      gesture = null;
+      if (!g?.touch) {
+        cancelPendingTap();
+        return;
+      }
+      const kind = classifyGesture(g, now);
+      if (kind === 'two-finger-tap') {
+        cancelPendingTap();
+        fitToView(true);
+      } else if (kind === 'tap') {
+        handleTap(g, e.clientX, e.clientY, now);
+      } else {
+        // A hold, pan or pinch: it was not the second tap.
+        cancelPendingTap();
+      }
     };
+
+    const onPointerCancel = (e) => {
+      const p = pointers.get(e.pointerId);
+      if (!p) return;
+      pointers.delete(e.pointerId);
+      if (gesture) gesture.cancelled = true;
+      cancelPendingTap();
+      if (!pointers.size) resetGesture();
+    };
+
+    // Shell opened the thread sheet from a long-press: stop panning under it.
+    const onThreadLongPress = () => resetGesture();
+    const onWindowBlur = () => resetGesture();
 
     // A pinch or pan can finish over a card or its controls and synthesize a click.
     root.addEventListener('click', (e) => {
@@ -1348,6 +1646,7 @@ export default {
     const onWheel = (e) => {
       e.preventDefault();
       clearPeek();
+      stopTween();
       // Pinch-to-zoom (ctrlKey on trackpad) or wheel zoom around cursor
       const sensitivity = e.ctrlKey ? 0.01 : 0.0024;
       const clampedDelta = Math.max(-160, Math.min(160, e.deltaY));
@@ -1355,7 +1654,10 @@ export default {
       zoomAround(e.clientX, e.clientY, factor, false);
     };
 
+    // Mouse double-click on empty canvas fits everything. Touch double-taps are
+    // handled above, so a browser-synthesized dblclick from touch is ignored.
     const onDblClick = (e) => {
+      if (isTouchClick()) return;
       if (e.target.closest('.v2-node') || e.target.closest('.v2-controls') || e.target.closest('.v2-crumb')) return;
       fitToView(true);
     };
@@ -1386,11 +1688,13 @@ export default {
 
     root.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('keydown', onKeyDown);
     root.addEventListener('wheel', onWheel, { passive: false });
     root.addEventListener('dblclick', onDblClick);
+    container.addEventListener('t3:thread-longpress', onThreadLongPress);
     controls.addEventListener('click', onControlClick);
 
     let resizeObserver = null;
@@ -1404,6 +1708,7 @@ export default {
     }
 
     // Initial render
+    paint(cam);
     render(true);
 
     return {
@@ -1425,14 +1730,17 @@ export default {
 
       unmount() {
         clearPeek();
-        clearTimeout(animTimer);
+        stopTween({ adopt: false });
+        resetGesture();
         root.removeEventListener('pointerdown', onPointerDown);
         window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerup', endDrag);
-        window.removeEventListener('pointercancel', endDrag);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('blur', onWindowBlur);
         window.removeEventListener('keydown', onKeyDown);
         root.removeEventListener('wheel', onWheel);
         root.removeEventListener('dblclick', onDblClick);
+        container.removeEventListener('t3:thread-longpress', onThreadLongPress);
         controls.removeEventListener('click', onControlClick);
         if (resizeObserver) resizeObserver.disconnect();
         root.remove();
