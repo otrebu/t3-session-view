@@ -566,6 +566,55 @@ export default {
     let focusedNodeKey = null;
     let hasFittedOnce = false;
     let animTimer = null;
+    let peekTimer = null;
+    let peekedEl = null;
+
+    const PEEK_DWELL_MS = 420;
+
+    function clearPeek() {
+      clearTimeout(peekTimer);
+      peekTimer = null;
+      if (peekedEl) {
+        peekedEl.classList.remove('v2-node--peek');
+        peekedEl.style.removeProperty('--peek-scale');
+        peekedEl.style.removeProperty('transform-origin');
+        peekedEl = null;
+      }
+    }
+
+    function activatePeek(el) {
+      if (!el || isDragging || !el.isConnected) return;
+      clearPeek();
+
+      // Scale card up to comfortable ~1.06x screen legibility when zoomed out,
+      // or a gentle 1.12x focus pop when already near 1:1
+      const targetVisualScale = cam.scale < 0.92 ? 1.06 : 1.12;
+      const localScale = Math.max(1.1, Math.min(2.4, targetVisualScale / Math.max(0.25, cam.scale)));
+
+      // Smart transform-origin so zoomed card stays inside viewport edges
+      const rootRect = root.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const extraW = (elRect.width * (localScale - 1)) / 2 + 16;
+      const extraH = (elRect.height * (localScale - 1)) / 2 + 24;
+
+      let ox = 'center';
+      if (elRect.left - rootRect.left < extraW) ox = 'left';
+      else if (rootRect.right - elRect.right < extraW) ox = 'right';
+
+      let oy = 'center';
+      if (elRect.top - rootRect.top < extraH) oy = 'top';
+      else if (rootRect.bottom - elRect.bottom < extraH) oy = 'bottom';
+
+      el.style.setProperty('--peek-scale', localScale.toFixed(3));
+      el.style.transformOrigin = `${ox} ${oy}`;
+      el.classList.add('v2-node--peek');
+      peekedEl = el;
+    }
+
+    function schedulePeek(el) {
+      clearTimeout(peekTimer);
+      peekTimer = setTimeout(() => activatePeek(el), PEEK_DWELL_MS);
+    }
 
     function filterSignature(d) {
       return JSON.stringify({
@@ -845,6 +894,7 @@ export default {
     }
 
     function render(shouldAutoFit = false) {
+      clearPeek();
       clearHover();
       nodeElMap = new Map();
       edgeEntries = [];
@@ -1212,9 +1262,13 @@ export default {
         }
 
         el.addEventListener('pointerenter', () => {
-          if (!isDragging) applyHover(node);
+          if (!isDragging) {
+            applyHover(node);
+            schedulePeek(el);
+          }
         });
         el.addEventListener('pointerleave', () => {
+          clearPeek();
           clearHover();
         });
 
@@ -1266,6 +1320,7 @@ export default {
       if (!dragMoved && Math.hypot(dx, dy) > 4) {
         dragMoved = true;
         root.classList.add('v2-dragging');
+        clearPeek();
         clearHover();
       }
       if (dragMoved) {
@@ -1290,6 +1345,7 @@ export default {
 
     const onWheel = (e) => {
       e.preventDefault();
+      clearPeek();
       // Pinch-to-zoom (ctrlKey on trackpad) or wheel zoom around cursor
       const sensitivity = e.ctrlKey ? 0.01 : 0.0024;
       const clampedDelta = Math.max(-160, Math.min(160, e.deltaY));
@@ -1366,6 +1422,7 @@ export default {
       },
 
       unmount() {
+        clearPeek();
         clearTimeout(animTimer);
         root.removeEventListener('pointerdown', onPointerDown);
         window.removeEventListener('pointermove', onPointerMove);
