@@ -70,6 +70,62 @@ html, body {
   flex-shrink: 0;
 }
 .dot-live.ok { background: var(--ok); }
+.dot-live.off { background: var(--fg-dim); }
+
+/* Live status pill: the only connection control in the header */
+.live-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px 0 8px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--fg-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.live-pill:hover,
+.live-pill[aria-expanded="true"] {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.live-pill.needs-auth {
+  border-color: rgba(91, 155, 255, 0.5);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.live-pop {
+  left: 0;
+  right: auto;
+  width: 300px;
+}
+.live-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.live-row-text .fp-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-pop .fp-action { flex-shrink: 0; }
+.live-pop .fp-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.live-pop .fp-action.quiet {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--fg-muted);
+}
 
 .app-name {
   font-weight: 600;
@@ -155,6 +211,8 @@ html, body {
   font-size: 10px;
   font-weight: 700;
 }
+
+.filter-badge[hidden] { display: none; }
 
 .filter-pop {
   position: absolute;
@@ -304,30 +362,6 @@ html, body {
   .search-box { width: 120px; }
 }
 
-/* Quiet Pending Actions Pill (hidden when 0) */
-.pending-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 9px;
-  background: rgba(234, 179, 8, 0.12);
-  border: 1px solid rgba(234, 179, 8, 0.38);
-  border-radius: 8px;
-  color: var(--warn);
-  font-family: var(--mono);
-  font-size: 11px;
-  cursor: pointer;
-}
-.pending-btn:hover { background: rgba(234, 179, 8, 0.2); }
-.pending-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--warn);
-}
-.pending-pop { width: 320px; }
 .fp-head {
   display: flex;
   align-items: center;
@@ -338,39 +372,6 @@ html, body {
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
-}
-.pending-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  max-height: 210px;
-  overflow-y: auto;
-}
-.pending-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 11px;
-}
-.pending-item-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-muted);
-}
-.pending-act-tag {
-  font-family: var(--mono);
-  font-size: 10px;
-  color: var(--accent);
-  background: var(--accent-soft);
-  padding: 1px 6px;
-  border-radius: 999px;
-  flex-shrink: 0;
 }
 .fp-action {
   appearance: none;

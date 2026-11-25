@@ -2,212 +2,62 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
+
+import { createT3Mcp } from './lib/t3-mcp.mjs';
+import { createT3ShellFeed } from './lib/t3-shell-feed.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_DIR = path.join(__dirname, 'data');
-const SNAPSHOT_FILE = path.join(DATA_DIR, 'snapshot.json');
-const LOCAL_CONFIG_FILE = path.join(__dirname, 'config.local.json');
 
-function loadConfig() {
-  const defaults = {
-    port: 4173,
-    host: '127.0.0.1',
-    t3BundleId: 'com.t3tools.t3code',
-    t3Bin: 't3',
-    controlThreadId: null,
-    environmentAliases: {},
-  };
-  try {
-    if (fs.existsSync(LOCAL_CONFIG_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LOCAL_CONFIG_FILE, 'utf8'));
-      return {
-        ...defaults,
-        ...parsed,
-        environmentAliases: {
-          ...defaults.environmentAliases,
-          ...(parsed.environmentAliases || {}),
-        },
-      };
-    }
-  } catch (err) {
-    console.error('Failed to load config.local.json:', err.message);
-  }
-  return defaults;
-}
-
-const config = loadConfig();
-const PORT = Number(process.env.PORT || config.port);
-const HOST = process.env.HOST || config.host;
-const ALLOWED_ORIGINS = new Set([
-  `http://localhost:${PORT}`,
-  `http://127.0.0.1:${PORT}`,
-  `http://[::1]:${PORT}`,
-]);
-
-function openDeepLink(deepLink, cb) {
-  if (process.platform === 'darwin') {
-    const args = config.t3BundleId ? ['-b', config.t3BundleId, deepLink] : [deepLink];
-    execFile('/usr/bin/open', args, cb);
-    return;
-  }
-  execFile('xdg-open', [deepLink], cb);
-}
-
-function runT3Cli(args) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      config.t3Bin || 't3',
-      args,
-      { timeout: 15000, maxBuffer: 5 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error((stderr || err.message || 't3 CLI failed').trim()));
-          return;
-        }
-        resolve(stdout);
-      }
-    );
-  });
-}
-
-function applyOptimisticAction(match, action, payload = {}) {
-  const { env, thread } = match;
-  const nowIso = new Date().toISOString();
-  switch (action) {
-    case 'settle':
-      thread.settled = true;
-      thread.updatedAt = nowIso;
-      break;
-    case 'unsettle':
-      thread.settled = false;
-      thread.updatedAt = nowIso;
-      break;
-    case 'pin':
-      thread.pinned = true;
-      break;
-    case 'unpin':
-      thread.pinned = false;
-      break;
-    case 'snooze':
-      thread.snoozed = true;
-      thread.snoozedUntil = payload.snoozedUntil || null;
-      break;
-    case 'unsnooze':
-      thread.snoozed = false;
-      thread.snoozedUntil = null;
-      break;
-    case 'archive':
-      env.threads = (env.threads || []).filter((t) => t.threadId !== thread.threadId);
-      break;
-    case 'rename':
-      if (payload.title) thread.title = String(payload.title).trim();
-      break;
-    case 'interrupt':
-      if (thread.status === 'running' || thread.status === 'waiting') {
-        thread.status = 'interrupted';
-      }
-      break;
-    case 'mark_unread':
-      thread.unread = true;
-      break;
-    default:
-      break;
-  }
-}
-
-function formatControlPrompt(entry) {
-  const isRemote = Boolean(entry.environmentId && entry.environmentRole !== 'local');
-  const envArg = isRemote ? `, environmentId: "${entry.environmentId}"` : '';
-  const patchUrl = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}/api/thread-patch`;
-
-  const lines = [
-    `Execute this single T3 Code thread action from t3-session-view and reply in 1 line:`,
-    `- action: ${entry.action}`,
-    `- environmentId: ${entry.environmentId}${isRemote ? ' (remote — pass environmentId to the MCP tool)' : ' (local)'}`,
-    `- threadId: ${entry.threadId}`,
-    `- currentTitle: ${entry.threadTitle || ''}`,
-  ];
-  if (entry.payload && Object.keys(entry.payload).length) {
-    lines.push(`- payload: ${JSON.stringify(entry.payload)}`);
-  }
-
-  switch (entry.action) {
-    case 'regenerate_title':
-      lines.push(
-        `1. Call t3_thread_update({ action: "regenerate_title", threadId: "${entry.threadId}"${envArg} }).`,
-        `2. Wait briefly if regeneration is async, call t3_thread_read({ threadId: "${entry.threadId}"${envArg}, limit: 1 }) to read the updated thread.title.`,
-        `3. Push the updated title back to the UI with:`,
-        `curl -sS -X POST "${patchUrl}" -H 'Content-Type: application/json' -d '{"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"title":"<NEW_TITLE>"}}'`
-      );
-      break;
-    case 'rename':
-      lines.push(
-        `1. Call t3_thread_update({ action: "rename", threadId: "${entry.threadId}", title: ${JSON.stringify(entry.payload?.title || '')}${envArg} }).`,
-        `2. Confirm via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"title":${JSON.stringify(entry.payload?.title || '')}}}.`
-      );
-      break;
-    case 'settle':
-    case 'unsettle':
-    case 'pin':
-    case 'unpin':
-    case 'archive':
-    case 'snooze':
-    case 'unsnooze':
-    case 'mark_unread':
-      lines.push(
-        `1. Call t3_thread_organize({ action: "${entry.action}", threadId: "${entry.threadId}"${entry.payload?.snoozedUntil ? `, snoozedUntil: ${JSON.stringify(entry.payload.snoozedUntil)}` : ''}${envArg} }).`,
-        entry.action === 'archive'
-          ? `2. Confirm removal via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","remove":true}.`
-          : `2. No extra snapshot push needed unless the organize call failed.`
-      );
-      break;
-    case 'interrupt':
-      lines.push(
-        `1. Call t3_thread_interrupt({ threadId: "${entry.threadId}"${envArg} }) (or task_cancel if it is a delegated child task).`,
-        `2. Push status update via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"status":"interrupted"}}.`
-      );
-      break;
-    case 'send':
-      lines.push(
-        `1. Call t3_thread_send({ threadId: "${entry.threadId}", message: ${JSON.stringify(entry.payload?.text || '')}${envArg} }).`
-      );
-      break;
-    default:
-      lines.push(`Use the matching t3-code MCP tool.`);
-  }
-  return lines.join('\n');
-}
-
-function findKnownThread(environmentId, threadId) {
-  const envs = state.snapshot?.environments || [];
-  const env = envs.find((e) => e.environmentId === environmentId);
-  if (!env) return null;
-  const thread = (env.threads || []).find((t) => t.threadId === threadId);
-  if (!thread) return null;
-  return { env, thread };
-}
-
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
-let state = {
-  snapshot: loadSnapshot(),
-  pendingActions: [],
-  updatedAt: new Date().toISOString(),
+const DEFAULT_CONFIG = {
+  port: 4173,
+  host: '127.0.0.1',
+  t3BundleId: 'com.t3tools.t3code',
+  t3Bin: 't3',
+  t3Origin: null,
+  environmentAliases: {},
 };
 
-const sseClients = new Set();
+const OPTIMISTIC_TTL_MS = 4000;
 
-function loadSnapshot() {
-  try {
-    if (fs.existsSync(SNAPSHOT_FILE)) {
-      return JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'));
+const THREAD_ACTIONS = new Set([
+  'settle', 'unsettle', 'pin', 'unpin', 'archive',
+  'snooze', 'unsnooze', 'mark_unread', 'rename', 'regenerate_title',
+  'interrupt', 'send',
+]);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function loadConfig(configFile, overrides = {}) {
+  let parsed = {};
+  if (configFile) {
+    try {
+      if (fs.existsSync(configFile)) parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    } catch (err) {
+      console.error(`Failed to load ${path.basename(configFile)}:`, err.message);
     }
-  } catch (err) {
-    console.error('Failed to load snapshot:', err.message);
   }
+  return {
+    ...DEFAULT_CONFIG,
+    ...parsed,
+    ...overrides,
+    environmentAliases: {
+      ...(parsed.environmentAliases || {}),
+      ...(overrides.environmentAliases || {}),
+    },
+  };
+}
+
+function emptySnapshot() {
   return {
     generatedAt: new Date().toISOString(),
     currentThreadId: null,
@@ -216,19 +66,14 @@ function loadSnapshot() {
   };
 }
 
-function saveSnapshot(snapshot) {
-  fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2));
+function isLoopbackHost(host) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
 
-function broadcast(event, data) {
-  const chunk = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of sseClients) {
-    try {
-      res.write(chunk);
-    } catch {
-      sseClients.delete(res);
-    }
-  }
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
 }
 
 function readJsonBody(req) {
@@ -257,278 +102,676 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, status, payload) {
-  const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   });
-  res.end(body);
+  res.end(JSON.stringify(payload));
 }
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-};
+function sendHtml(res, status, title, message, backHref) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+<body style="font:14px -apple-system,system-ui,sans-serif;background:#0b0c0f;color:#eaedf3;padding:40px">
+<h3 style="margin:0 0 8px">${escapeHtml(title)}</h3>
+<p style="color:#9098ac">${escapeHtml(message)}</p>
+<p><a style="color:#5b9bff" href="${escapeHtml(backHref)}">Back to T3 Sessions</a></p></body>`);
+}
 
-const handleRequest = async (req, res) => {
-  const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
-  const pathname = url.pathname;
-
-  try {
-    if (pathname === '/api/events' && req.method === 'GET') {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      });
-      res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, updatedAt: state.updatedAt })}\n\n`);
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
-      return;
-    }
-
-    if (pathname === '/api/state' && req.method === 'GET') {
-      return sendJson(res, 200, {
-        ...state,
-        config: {
-          environmentAliases: config.environmentAliases || {},
-          hasControlThread: Boolean(config.controlThreadId),
-        },
-      });
-    }
-
-    if (pathname === '/api/state' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (body.snapshot) {
-        state.snapshot = body.snapshot;
-      } else if (body.threadDetail && body.threadDetail.threadId) {
-        state.snapshot.threadDetails = state.snapshot.threadDetails || {};
-        state.snapshot.threadDetails[body.threadDetail.threadId] = body.threadDetail;
-      } else if (body.environments) {
-        state.snapshot = { ...state.snapshot, ...body, generatedAt: new Date().toISOString() };
-      }
-      state.updatedAt = new Date().toISOString();
-      saveSnapshot(state.snapshot);
-      broadcast('snapshot', state);
-      return sendJson(res, 200, { ok: true, updatedAt: state.updatedAt });
-    }
-
-    if (pathname === '/api/focus-thread' && req.method === 'POST') {
-      const origin = req.headers.origin;
-      if (origin && !ALLOWED_ORIGINS.has(origin)) {
-        return sendJson(res, 403, { error: 'Forbidden origin' });
-      }
-      const body = await readJsonBody(req);
-      const { environmentId, threadId } = body || {};
-      const match = findKnownThread(environmentId, threadId);
-      if (!match) {
-        return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
-      }
-      const deepLink = `t3code://threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
-      openDeepLink(deepLink, (err) => {
-        if (err) {
-          return sendJson(res, 500, { error: err.message });
+/**
+ * Return `environments` with one accepted action reflected on its thread.
+ * Copies what it changes; rows owned by a live source are never mutated.
+ */
+function withOptimisticAction(environments, { environmentId, threadId, action, payload = {}, at }) {
+  return environments.map((env) => {
+    if (env.environmentId !== environmentId) return env;
+    const threads = env.threads || [];
+    if (!threads.some((t) => t.threadId === threadId)) return env;
+    if (action === 'archive') return { ...env, threads: threads.filter((t) => t.threadId !== threadId) };
+    return {
+      ...env,
+      threads: threads.map((thread) => {
+        if (thread.threadId !== threadId) return thread;
+        const next = { ...thread };
+        switch (action) {
+          case 'settle': next.settled = true; next.updatedAt = at; break;
+          case 'unsettle': next.settled = false; next.updatedAt = at; break;
+          case 'pin': next.pinned = true; break;
+          case 'unpin': next.pinned = false; break;
+          case 'snooze': next.snoozed = true; next.snoozedUntil = payload.snoozedUntil || null; break;
+          case 'unsnooze': next.snoozed = false; next.snoozedUntil = null; break;
+          case 'rename': if (payload.title) next.title = String(payload.title).trim(); break;
+          case 'interrupt':
+            if (next.status === 'running' || next.status === 'waiting') next.status = 'interrupted';
+            break;
+          case 'mark_unread': next.unread = true; break;
+          default: break;
         }
-        sendJson(res, 200, {
-          ok: true,
-          deepLink,
-          environment: match.env.label,
-          title: match.thread.title,
-        });
-      });
-      return;
-    }
+        return next;
+      }),
+    };
+  });
+}
 
-    if (pathname === '/api/thread-show' && req.method === 'POST') {
-      const origin = req.headers.origin;
-      if (origin && !ALLOWED_ORIGINS.has(origin)) {
-        return sendJson(res, 403, { error: 'Forbidden origin' });
+/** Fill keys the push feed does not carry (counts, …) from the last MCP row for the same thread. */
+function backfillEnvironment(primary, secondary) {
+  if (!secondary) return primary;
+  const fallbackById = new Map((secondary.threads || []).map((t) => [t.threadId, t]));
+  return {
+    ...primary,
+    threads: (primary.threads || []).map((thread) => {
+      const fallback = fallbackById.get(thread.threadId);
+      if (!fallback) return thread;
+      const merged = { ...thread };
+      for (const [key, value] of Object.entries(fallback)) {
+        if (merged[key] === undefined) merged[key] = value;
       }
-      const { environmentId, threadId, messages = 6 } = (await readJsonBody(req)) || {};
-      const match = findKnownThread(environmentId, threadId);
-      if (!match) {
-        return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
-      }
-      if (match.env.role !== 'local') {
-        return sendJson(res, 200, {
-          ok: true,
-          remote: true,
-          thread: match.thread,
-          items: [],
-          note: 'Quick Peek via t3 CLI only reads local threads; open in T3 Code to view remote messages.',
-        });
-      }
-      const count = Math.max(1, Math.min(20, Number(messages) || 6));
-      const stdout = await runT3Cli(['thread', 'show', threadId, '--messages', String(count), '--json']);
-      const parsed = JSON.parse(stdout);
-      return sendJson(res, 200, { ok: true, remote: false, ...parsed });
-    }
+      return merged;
+    }),
+  };
+}
 
-    if (pathname === '/api/thread-action' && req.method === 'POST') {
-      const origin = req.headers.origin;
-      if (origin && !ALLOWED_ORIGINS.has(origin)) {
-        return sendJson(res, 403, { error: 'Forbidden origin' });
-      }
-      const ALLOWED_ACTIONS = new Set([
-        'settle', 'unsettle', 'pin', 'unpin', 'archive',
-        'snooze', 'unsnooze', 'mark_unread', 'rename', 'regenerate_title',
-        'interrupt', 'send',
-      ]);
-      const { action, environmentId, threadId, payload = {} } = (await readJsonBody(req)) || {};
-      if (!ALLOWED_ACTIONS.has(action)) {
-        return sendJson(res, 400, { error: `Unsupported action: ${action}` });
-      }
-      const match = findKnownThread(environmentId, threadId);
-      if (!match) {
-        return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
-      }
+export async function startServer(options = {}) {
+  const configFile = options.configFile === undefined
+    ? path.join(__dirname, 'config.local.json')
+    : options.configFile;
+  const config = loadConfig(configFile, options.config);
+  const dataDir = options.dataDir || path.join(__dirname, 'data');
+  const snapshotFile = path.join(dataDir, 'snapshot.json');
+  const log = options.quiet
+    ? { info() {}, warn() {}, error() {} }
+    : { info: console.log, warn: console.warn, error: console.error };
 
-      // Direct live CLI execution for sending messages to local threads
-      if (action === 'send' && match.env.role === 'local') {
-        const text = String(payload?.text || '').trim();
-        if (!text) return sendJson(res, 400, { error: 'Message text is required' });
-        const stdout = await runT3Cli(['thread', 'send', threadId, text, '--json']);
-        let cliResult = null;
-        try { cliResult = JSON.parse(stdout); } catch {}
-        match.thread.updatedAt = new Date().toISOString();
-        match.thread.status = 'running';
-        state.updatedAt = new Date().toISOString();
-        saveSnapshot(state.snapshot);
-        broadcast('snapshot', state);
-        return sendJson(res, 200, { ok: true, mode: 'cli', cliResult });
-      }
-
-      // Optimistic local state update for immediate UI feedback
-      applyOptimisticAction(match, action, payload);
-      state.updatedAt = new Date().toISOString();
-      saveSnapshot(state.snapshot);
-      broadcast('snapshot', state);
-
-      const entry = {
-        id: crypto.randomUUID().slice(0, 8),
-        createdAt: state.updatedAt,
-        action,
-        type: action,
-        environmentId,
-        environmentLabel: match.env.label,
-        environmentRole: match.env.role,
-        threadId,
-        threadTitle: match.thread.title,
-        isSubagent: Boolean(match.thread.parentThreadId || match.thread.relationshipToParent === 'subagent'),
-        payload,
-      };
-
-      // Optional auto-dispatch to a configured T3 Code control thread via official `t3 thread send`
-      if (config.controlThreadId) {
-        try {
-          await runT3Cli(['thread', 'send', config.controlThreadId, formatControlPrompt(entry), '--json']);
-          return sendJson(res, 200, { ok: true, mode: 'dispatched', entry });
-        } catch (err) {
-          entry.dispatchError = err.message;
-        }
-      }
-
-      state.pendingActions.push(entry);
-      broadcast('actions', { actions: state.pendingActions });
-      return sendJson(res, 200, { ok: true, mode: 'queued', entry });
-    }
-
-    if (pathname === '/api/thread-patch' && req.method === 'POST') {
-      const origin = req.headers.origin;
-      if (origin && !ALLOWED_ORIGINS.has(origin)) {
-        return sendJson(res, 403, { error: 'Forbidden origin' });
-      }
-      const { environmentId, threadId, patch, remove } = (await readJsonBody(req)) || {};
-      const match = findKnownThread(environmentId, threadId);
-      if (!match) {
-        return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
-      }
-      if (remove) {
-        match.env.threads = (match.env.threads || []).filter((t) => t.threadId !== threadId);
-      } else if (patch && typeof patch === 'object') {
-        const ALLOWED_PATCH_KEYS = ['title', 'status', 'settled', 'pinned', 'snoozed', 'snoozedUntil', 'updatedAt'];
-        for (const k of ALLOWED_PATCH_KEYS) {
-          if (patch[k] !== undefined) match.thread[k] = patch[k];
-        }
-      }
-      state.updatedAt = new Date().toISOString();
-      saveSnapshot(state.snapshot);
-      broadcast('snapshot', state);
-      return sendJson(res, 200, { ok: true, updatedAt: state.updatedAt });
-    }
-
-    if (pathname === '/api/actions' && req.method === 'GET') {
-      return sendJson(res, 200, { actions: state.pendingActions });
-    }
-
-    if (pathname === '/api/actions' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const action = {
-        id: crypto.randomUUID().slice(0, 8),
-        createdAt: new Date().toISOString(),
-        type: body.type || 'custom',
-        environmentId: body.environmentId || null,
-        threadId: body.threadId || null,
-        threadTitle: body.threadTitle || null,
-        payload: body.payload || null,
-      };
-      state.pendingActions.push(action);
-      state.updatedAt = new Date().toISOString();
-      broadcast('actions', { actions: state.pendingActions });
-      return sendJson(res, 201, { ok: true, action });
-    }
-
-    if (pathname === '/api/actions/clear' && req.method === 'POST') {
-      const popped = [...state.pendingActions];
-      state.pendingActions = [];
-      state.updatedAt = new Date().toISOString();
-      broadcast('actions', { actions: state.pendingActions });
-      return sendJson(res, 200, { ok: true, consumed: popped });
-    }
-
-    if (pathname.startsWith('/api/actions/') && req.method === 'DELETE') {
-      const id = pathname.slice('/api/actions/'.length);
-      state.pendingActions = state.pendingActions.filter((a) => a.id !== id);
-      broadcast('actions', { actions: state.pendingActions });
-      return sendJson(res, 200, { ok: true });
-    }
-
-    // Static files
-    const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-    const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-    const fullPath = path.join(PUBLIC_DIR, safePath);
-    if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not found');
-      return;
-    }
-
-    const ext = path.extname(fullPath);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-    fs.createReadStream(fullPath).pipe(res);
-  } catch (err) {
-    sendJson(res, 500, { error: err.message });
+  const requestedPort = Number(options.port ?? process.env.PORT ?? config.port);
+  const HOST = options.host || process.env.HOST || config.host;
+  // This process holds a T3 credential and has no login of its own, so it is
+  // only ever reachable from this machine.
+  if (!isLoopbackHost(HOST)) {
+    throw new Error(`host must be a loopback address (127.0.0.1, localhost or ::1), got "${HOST}"`);
   }
-};
+  let PORT = requestedPort;
+  let allowedOrigins = new Set();
+  let allowedHosts = new Set();
 
-const server = http.createServer(handleRequest);
-server.listen(PORT, HOST, () => {
-  console.log(`T3 Session View running at http://${HOST}:${PORT}`);
-});
+  fs.mkdirSync(dataDir, { recursive: true });
 
-if (HOST === '127.0.0.1' || HOST === 'localhost') {
-  const ipv6Server = http.createServer(handleRequest);
-  ipv6Server.on('error', (err) => {
-    if (err.code !== 'EADDRNOTAVAIL' && err.code !== 'EAFNOSUPPORT') {
-      console.error('IPv6 listener error:', err.message);
+  function loadSnapshot() {
+    try {
+      if (fs.existsSync(snapshotFile)) {
+        const parsed = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+        if (parsed && Array.isArray(parsed.environments)) return parsed;
+      }
+    } catch (err) {
+      log.error('Failed to load snapshot:', err.message);
     }
+    return emptySnapshot();
+  }
+
+  const state = {
+    snapshot: loadSnapshot(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const sseClients = new Set();
+  let saveTimer = null;
+  let broadcastTimer = null;
+  let closed = false;
+
+  function flushSnapshot() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try {
+      fs.writeFileSync(snapshotFile, JSON.stringify(state.snapshot, null, 2));
+    } catch (err) {
+      log.error('Failed to save snapshot:', err.message);
+    }
+  }
+
+  function scheduleSave() {
+    if (saveTimer || closed) return;
+    saveTimer = setTimeout(flushSnapshot, 1500);
+    saveTimer.unref?.();
+  }
+
+  function sendEvent(event, data) {
+    const chunk = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(chunk);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  // --- Live sources -------------------------------------------------------
+
+  // Declared up front: either factory may call back before the other exists.
+  let mcp = null;
+  let feed = null;
+  let pushWasConnected = false;
+  let localHeldSince = null; // set when push drops; cleared by the next MCP full local sweep
+  let holdTimer = null;
+  let optimistic = []; // accepted actions shown until their source confirms (short TTL)
+  const authReturnOrigins = new Map(); // OAuth state → page origin that started the sign-in
+
+  mcp = createT3Mcp({
+    tokenFile: path.join(dataDir, 't3-mcp-token.json'),
+    getRedirectUri: () => `http://127.0.0.1:${PORT}/oauth/callback`,
+    origin: config.t3Origin || undefined,
+    runtimeFile: options.runtimeFile,
+    getClientCount: () => sseClients.size,
+    isLocalPushActive: () => Boolean(feed?.isConnected()),
+    onEnvironments: () => recompose('mcp'),
+    onStatus: () => publishStatus(),
+    intervals: options.intervals,
+    logger: log,
   });
-  ipv6Server.listen(PORT, '::1', () => {
-    console.log(`T3 Session View also listening on http://[::1]:${PORT}`);
+
+  feed = createT3ShellFeed({
+    tokenFile: path.join(dataDir, 't3-feed-token.json'),
+    origin: config.t3Origin || undefined,
+    runtimeFile: options.runtimeFile,
+    t3Bin: config.t3Bin || 't3',
+    issueToken: options.issueFeedToken,
+    onEnvironment: () => recompose('push'),
+    onStatus: () => {
+      // The feed reports status on every delta; only a connect/disconnect matters here.
+      const connected = Boolean(feed?.isConnected());
+      if (connected !== pushWasConnected) {
+        pushWasConnected = connected;
+        if (connected) {
+          localHeldSince = null;
+        } else {
+          // MCP's local rows went stale while push was authoritative (its fast poll
+          // was paused). Keep showing the last pushed rows until a fresh full sweep lands.
+          localHeldSince = Date.now();
+          mcp?.refreshEnvironment(feed?.getEnvironment()?.environmentId);
+          // An unchanged sweep emits nothing, so watch for its completion: briskly
+          // at first, then slowly (T3 Code may simply be closed).
+          const heldAt = localHeldSince;
+          const check = () => {
+            if (closed || localHeldSince !== heldAt) return;
+            if (Date.parse(mcp.getStatus().lastSyncAt || '') > heldAt) return recompose('hold-released');
+            holdTimer = setTimeout(check, Date.now() - heldAt < 30000 ? 250 : 5000);
+            holdTimer.unref?.();
+          };
+          clearTimeout(holdTimer);
+          holdTimer = setTimeout(check, 250);
+          holdTimer.unref?.();
+        }
+        mcp?.wake(); // drop or resume the local fast poll now
+        recompose('push-status');
+      }
+      publishStatus();
+    },
+    backoff: options.feedBackoff,
+    logger: log,
   });
+
+  function liveStatus() {
+    const m = mcp?.getStatus() || { state: 'unauthenticated' };
+    const f = feed?.getStatus() || { state: 'unconfigured', needsToken: true };
+    const mcpLive = m.state === 'connected';
+    const pushLive = Boolean(feed?.isConnected());
+    return {
+      mode: mcpLive && pushLive ? 'push+mcp' : mcpLive ? 'mcp' : pushLive ? 'push' : 'offline',
+      mcp: {
+        state: m.state,
+        expiresAt: m.expiresAt ?? null,
+        lastSyncAt: m.lastSyncAt ?? null,
+        lastError: m.lastError ?? null,
+        environments: (m.environments || []).map((e) => ({
+          environmentId: e.environmentId,
+          label: e.label,
+          role: e.role,
+          status: e.status,
+          lastPolledAt: e.lastPolledAt ?? null,
+          lastError: e.lastError ?? null,
+        })),
+      },
+      push: {
+        state: f.state,
+        needsToken: Boolean(f.needsToken),
+        lastError: f.lastError ?? null,
+        lastErrorCode: f.lastErrorCode ?? null,
+        lastEventAt: f.lastEventAt ?? null,
+      },
+    };
+  }
+
+  // Everything a browser ever sees is built here: no tokens, no file paths.
+  function publicState() {
+    return {
+      snapshot: state.snapshot,
+      updatedAt: state.updatedAt,
+      config: { environmentAliases: config.environmentAliases || {} },
+      live: liveStatus(),
+    };
+  }
+
+  // Status goes out at once when something meaningful changes; timestamp-only
+  // ticks (every poll or push delta) are held to one event per 10 s.
+  let lastStatusKey = '';
+  let lastStatusJson = '';
+  let lastStatusSentAt = 0;
+  function publishStatus() {
+    if (closed) return;
+    const status = liveStatus();
+    const json = JSON.stringify(status);
+    if (json === lastStatusJson) return;
+    const key = JSON.stringify(status, (k, v) => (k === 'lastSyncAt' || k === 'lastEventAt' || k === 'lastPolledAt' ? undefined : v));
+    const now = Date.now();
+    if (key === lastStatusKey && now - lastStatusSentAt < 10000) return;
+    lastStatusKey = key;
+    lastStatusJson = json;
+    lastStatusSentAt = now;
+    sendEvent('status', status);
+  }
+
+  function scheduleBroadcast() {
+    if (broadcastTimer || closed) return;
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      sendEvent('snapshot', publicState());
+    }, 120);
+    broadcastTimer.unref?.();
+  }
+
+  function commit() {
+    state.updatedAt = new Date().toISOString();
+    scheduleSave();
+    scheduleBroadcast();
+  }
+
+  /**
+   * Merge the two live sources into the snapshot the views render.
+   * Local rows come from the push feed while it is connected (MCP rows only
+   * back-fill keys the feed lacks); otherwise from the MCP poller. Linked
+   * remote machines always come from MCP. Saved rows are kept per machine
+   * until that machine has really been loaded, so the tree never blanks out
+   * or loses a machine while (re)connecting.
+   */
+  function recompose() {
+    if (closed || !mcp || !feed) return;
+    const previous = state.snapshot.environments || [];
+    const previousById = new Map(previous.map((e) => [e.environmentId, e]));
+    const previousLocal = previous.find((e) => e.role === 'local') || null;
+    const mcpEnvs = mcp.getEnvironments() || [];
+    const mcpStatus = mcp.getStatus();
+    const known = new Map((mcpStatus.environments || []).map((e) => [e.environmentId, e]));
+    const feedEnv = feed.isConnected() ? feed.getEnvironment() : null;
+
+    // Local machine
+    const mcpLocal =
+      mcpEnvs.find((e) => e.role === 'local') ||
+      (feedEnv && mcpEnvs.find((e) => e.environmentId === feedEnv.environmentId)) ||
+      null;
+    if (localHeldSince !== null && Date.parse(mcpStatus.lastSyncAt || '') > localHeldSince) localHeldSince = null;
+    let local;
+    if (feedEnv) local = backfillEnvironment(feedEnv, mcpLocal || previousLocal);
+    else if (localHeldSince !== null && previousLocal) local = previousLocal;
+    else local = mcpLocal || previousLocal;
+    const localId = local?.environmentId;
+
+    // Linked remote machines
+    const remotes = new Map();
+    for (const env of mcpEnvs) {
+      if (env === mcpLocal || env.environmentId === localId) continue;
+      const saved = previousById.get(env.environmentId);
+      // Listed but never loaded (unreachable since start-up): keep its saved rows, show its real status.
+      const neverLoaded = known.get(env.environmentId)?.loaded === false;
+      remotes.set(env.environmentId, neverLoaded && saved
+        ? { ...saved, label: env.label || saved.label, role: env.role, status: env.status }
+        : env);
+    }
+    for (const saved of previous) {
+      const id = saved.environmentId;
+      if (saved.role === 'local' || id === localId || remotes.has(id)) continue;
+      // Still loading, or the link list has not been read yet: keep. Unlinked for real: drop.
+      if (!mcpStatus.linksLoaded || known.has(id)) remotes.set(id, saved);
+    }
+
+    let next = [];
+    if (local) next.push(local);
+    next.push(...[...remotes.values()].sort((a, b) => (a.environmentId < b.environmentId ? -1 : 1)));
+
+    const now = Date.now();
+    optimistic = optimistic.filter((entry) => entry.until > now);
+    for (const entry of optimistic) next = withOptimisticAction(next, entry);
+
+    if (JSON.stringify(next) === JSON.stringify(previous)) return;
+    state.snapshot = { ...state.snapshot, environments: next, generatedAt: new Date().toISOString() };
+    commit();
+  }
+
+  /** Show an accepted action at once and keep it through recomposes until the source catches up. */
+  function rememberOptimistic(entry) {
+    const record = { ...entry, at: new Date().toISOString(), until: Date.now() + OPTIMISTIC_TTL_MS };
+    optimistic.push(record);
+    state.snapshot = {
+      ...state.snapshot,
+      environments: withOptimisticAction(state.snapshot.environments || [], record),
+    };
+    commit();
+    // If the source never confirms, fall back to what it really says.
+    const timer = setTimeout(() => recompose('optimistic-expired'), OPTIMISTIC_TTL_MS + 50);
+    timer.unref?.();
+  }
+
+  function findKnownThread(environmentId, threadId) {
+    const env = (state.snapshot?.environments || []).find((e) => e.environmentId === environmentId);
+    if (!env) return null;
+    const thread = (env.threads || []).find((t) => t.threadId === threadId);
+    if (!thread) return null;
+    return { env, thread };
+  }
+
+  function openDeepLink(deepLink, cb) {
+    if (options.openDeepLink) return options.openDeepLink(deepLink, cb);
+    if (process.platform === 'darwin') {
+      const args = config.t3BundleId ? ['-b', config.t3BundleId, deepLink] : [deepLink];
+      execFile('/usr/bin/open', args, cb);
+      return;
+    }
+    execFile('xdg-open', [deepLink], cb);
+  }
+
+  // --- HTTP ---------------------------------------------------------------
+
+  // The server holds a T3 credential, so API calls are only served to this
+  // page: a foreign Origin (another site) or Host (DNS rebinding) is refused.
+  function isTrustedRequest(req) {
+    const origin = req.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) return false;
+    if (!allowedHosts.has(String(req.headers.host || '').toLowerCase())) return false;
+    return true;
+  }
+
+  function sendLiveError(res, err) {
+    const code = err?.code || 'error';
+    const status =
+      code === 'needs_auth' ? 401 : code === 'bad_request' ? 400 : code === 'timeout' ? 504 : 502;
+    const message = code === 'needs_auth' ? 'T3 is not connected. Use Connect T3 in the header.' : err.message;
+    return sendJson(res, status, { error: message, code });
+  }
+
+  const handleRequest = async (req, res) => {
+    let pathname = '/';
+    try {
+      // Only path and query matter for routing, so the base is a fixed placeholder.
+      const url = new URL(req.url || '/', 'http://localhost');
+      pathname = url.pathname;
+      const isApi = pathname.startsWith('/api/') || pathname === '/oauth/callback';
+
+      if (isApi && !isTrustedRequest(req)) {
+        return sendJson(res, 403, { error: 'Forbidden origin' });
+      }
+
+      if (pathname === '/api/events' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, updatedAt: state.updatedAt, live: liveStatus() })}\n\n`);
+        // A tab that just (re)connected may have missed changes; hand it the current tree.
+        res.write(`event: snapshot\ndata: ${JSON.stringify(publicState())}\n\n`);
+        sseClients.add(res);
+        mcp.wake(); // first tab opens → polling resumes immediately
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (pathname === '/api/state' && req.method === 'GET') {
+        return sendJson(res, 200, publicState());
+      }
+
+      // Manual snapshot push (testing / seeding). Live sources overwrite it on their next change.
+      if (pathname === '/api/state' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        if (body.snapshot && Array.isArray(body.snapshot.environments)) {
+          state.snapshot = body.snapshot;
+        } else if (body.threadDetail && body.threadDetail.threadId) {
+          state.snapshot.threadDetails = state.snapshot.threadDetails || {};
+          state.snapshot.threadDetails[body.threadDetail.threadId] = body.threadDetail;
+        } else if (Array.isArray(body.environments)) {
+          state.snapshot = { ...state.snapshot, ...body, generatedAt: new Date().toISOString() };
+        } else {
+          return sendJson(res, 400, { error: 'Expected { snapshot }, { environments } or { threadDetail }' });
+        }
+        commit();
+        flushSnapshot();
+        return sendJson(res, 200, { ok: true, updatedAt: state.updatedAt });
+      }
+
+      if (pathname === '/api/t3/status' && req.method === 'GET') {
+        return sendJson(res, 200, liveStatus());
+      }
+
+      // Step 1 of the OAuth flow: the page POSTs here, then navigates to the returned T3 approval URL.
+      if (pathname === '/api/t3/connect' && req.method === 'POST') {
+        try {
+          const { authorizeUrl } = await mcp.beginAuth({ returnTo: '/' });
+          // Remember which of this page's origins (localhost / 127.0.0.1 / ::1) asked,
+          // so the callback lands back where the user's saved view lives.
+          const origin = req.headers.origin;
+          const authState = new URL(authorizeUrl).searchParams.get('state');
+          if (authState && origin && allowedOrigins.has(origin)) {
+            if (authReturnOrigins.size > 50) authReturnOrigins.clear();
+            authReturnOrigins.set(authState, origin);
+          }
+          return sendJson(res, 200, { ok: true, authorizeUrl });
+        } catch (err) {
+          return sendJson(res, 502, { error: `Could not start the T3 sign-in: ${err.message}`, code: err.code || 'error' });
+        }
+      }
+
+      // Step 2: T3 redirects the browser back here with the one-time code.
+      if (pathname === '/oauth/callback' && req.method === 'GET') {
+        const authState = url.searchParams.get('state');
+        const home = `${authReturnOrigins.get(authState) || `http://127.0.0.1:${PORT}`}/`;
+        authReturnOrigins.delete(authState);
+        try {
+          await mcp.completeAuth({
+            code: url.searchParams.get('code'),
+            state: authState,
+            iss: url.searchParams.get('iss'),
+            error: url.searchParams.get('error'),
+            error_description: url.searchParams.get('error_description'),
+          });
+          publishStatus();
+          res.writeHead(302, { Location: home, 'Cache-Control': 'no-store' });
+          res.end();
+        } catch (err) {
+          sendHtml(res, 400, 'T3 connection failed', err.message, home);
+        }
+        return;
+      }
+
+      if (pathname === '/api/t3/feed-connect' && req.method === 'POST') {
+        try {
+          await feed.issueAndConnect();
+        } catch (err) {
+          return sendJson(res, 502, { error: err.message, code: err.code || 'error', live: liveStatus() });
+        }
+        const live = liveStatus();
+        if (live.push.state !== 'connected') {
+          return sendJson(res, 502, {
+            error: live.push.lastError || 'Instant push could not connect; still polling via MCP.',
+            code: live.push.lastErrorCode || 'error',
+            live,
+          });
+        }
+        return sendJson(res, 200, { ok: true, live });
+      }
+
+      if (pathname === '/api/t3/sync' && req.method === 'POST') {
+        let result;
+        try {
+          result = await mcp.syncNow();
+        } catch (err) {
+          return sendLiveError(res, err);
+        }
+        recompose('sync');
+        return sendJson(res, 200, { ok: true, failed: result?.failed || [], live: liveStatus() });
+      }
+
+      if (pathname === '/api/focus-thread' && req.method === 'POST') {
+        const { environmentId, threadId } = (await readJsonBody(req)) || {};
+        const match = findKnownThread(environmentId, threadId);
+        if (!match) return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
+        const deepLink = `t3code://threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+        openDeepLink(deepLink, (err) => {
+          if (err) return sendJson(res, 500, { error: err.message });
+          sendJson(res, 200, { ok: true, deepLink, environment: match.env.label, title: match.thread.title });
+        });
+        return;
+      }
+
+      // Quick Peek: latest messages straight from T3 (local or linked remote).
+      if (pathname === '/api/thread-show' && req.method === 'POST') {
+        const { environmentId, threadId, messages = 6 } = (await readJsonBody(req)) || {};
+        const match = findKnownThread(environmentId, threadId);
+        if (!match) return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
+        const limit = Math.max(1, Math.min(20, Number(messages) || 6));
+        try {
+          const result = await mcp.readThread({ environmentId, threadId, limit });
+          return sendJson(res, 200, {
+            ok: true,
+            remote: match.env.role !== 'local',
+            thread: result?.thread || match.thread,
+            items: Array.isArray(result?.items) ? result.items : [],
+          });
+        } catch (err) {
+          return sendLiveError(res, err);
+        }
+      }
+
+      // Right-click controls: one direct MCP tool call each, no agent in between.
+      if (pathname === '/api/thread-action' && req.method === 'POST') {
+        const { action, environmentId, threadId, payload = {} } = (await readJsonBody(req)) || {};
+        if (!THREAD_ACTIONS.has(action)) {
+          return sendJson(res, 400, { error: `Unsupported action: ${action}` });
+        }
+        const match = findKnownThread(environmentId, threadId);
+        if (!match) return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
+        let outcome;
+        try {
+          outcome = await mcp.threadAction({ action, environmentId, threadId, payload: payload || {} });
+        } catch (err) {
+          return sendLiveError(res, err);
+        }
+        // T3 accepted it: reflect it now; the next push/poll confirms with real data.
+        rememberOptimistic({ environmentId, threadId, action, payload: payload || {} });
+        return sendJson(res, 200, { ok: true, mode: 'live', tool: outcome?.tool || null });
+      }
+
+      if (isApi) return sendJson(res, 404, { error: 'Not found' });
+
+      // Static files
+      const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
+      const fullPath = path.join(PUBLIC_DIR, safePath);
+      if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(fullPath);
+      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(fullPath).pipe(res);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 500, { error: err.message });
+      else res.end();
+    }
+  };
+
+  const servers = [];
+  const server = http.createServer(handleRequest);
+  servers.push(server);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(requestedPort, HOST, resolve);
+  });
+  PORT = server.address().port;
+  allowedOrigins = new Set([
+    `http://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`,
+    `http://[::1]:${PORT}`,
+  ]);
+  allowedHosts = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`, `[::1]:${PORT}`]);
+  log.info(`T3 Session View running at http://${HOST}:${PORT}`);
+
+  // `localhost` resolves to ::1 first in most browsers, so listen there too.
+  if (HOST !== '::1' && options.ipv6 !== false) {
+    const ipv6Server = http.createServer(handleRequest);
+    ipv6Server.on('error', (err) => {
+      if (!['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EADDRINUSE'].includes(err.code)) {
+        log.error('IPv6 listener error:', err.message);
+      }
+    });
+    ipv6Server.listen(PORT, '::1', () => {
+      log.info(`T3 Session View also listening on http://[::1]:${PORT}`);
+    });
+    servers.push(ipv6Server);
+  }
+
+  const keepAlive = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        res.write(': keep-alive\n\n');
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, 25000);
+  keepAlive.unref?.();
+
+  mcp.start();
+  feed.start();
+
+  async function close() {
+    if (closed) return;
+    closed = true;
+    clearInterval(keepAlive);
+    clearTimeout(holdTimer);
+    clearTimeout(broadcastTimer);
+    mcp.stop();
+    feed.stop();
+    flushSnapshot();
+    for (const res of sseClients) res.end();
+    sseClients.clear();
+    await Promise.all(servers.map((s) => new Promise((resolve) => {
+      s.close(() => resolve());
+      s.closeAllConnections?.();
+    })));
+  }
+
+  return {
+    port: PORT,
+    origin: `http://127.0.0.1:${PORT}`,
+    close,
+    mcp,
+    feed,
+    getState: publicState,
+    getClientCount: () => sseClients.size,
+  };
+}
+
+const isMain = (() => {
+  try {
+    return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  const app = await startServer();
+  const shutdown = () => {
+    app.close().finally(() => process.exit(0));
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

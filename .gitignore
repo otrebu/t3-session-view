@@ -1,6 +1,6 @@
-# Local machine config & live session snapshots (never commit)
+# Local machine config, T3 credentials & live session snapshots (never commit)
 config.local.json
-data/*.json
+data/*
 !data/.gitkeep
 
 # OS & tooling

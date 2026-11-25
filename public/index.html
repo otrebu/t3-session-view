@@ -13,7 +13,33 @@
   <div class="shell">
     <header class="bar">
       <div class="bar-left">
-        <span class="dot-live" id="sse-dot" title="SSE connecting"></span>
+        <div class="filter-anchor">
+          <button class="live-pill" id="live-pill" aria-expanded="false" aria-controls="live-pop" title="T3 Code connection">
+            <span class="dot-live" id="live-dot"></span>
+            <span id="live-label">Connecting…</span>
+          </button>
+
+          <div class="filter-pop live-pop" id="live-pop" hidden>
+            <div class="fp-row">
+              <div class="live-row-text">
+                <span class="fp-title">MCP</span>
+                <span class="fp-meta" id="live-mcp-state">—</span>
+              </div>
+              <button class="fp-action" id="live-mcp-btn">Connect T3 (OAuth)</button>
+            </div>
+            <div class="fp-row">
+              <div class="live-row-text">
+                <span class="fp-title">Local push</span>
+                <span class="fp-meta" id="live-push-state">—</span>
+              </div>
+              <button class="fp-action" id="live-push-btn">Enable Instant Push</button>
+            </div>
+            <div class="fp-foot">
+              <span class="fp-meta" id="live-meta">—</span>
+              <button class="fp-reset" id="live-sync">Sync now</button>
+            </div>
+          </div>
+        </div>
         <span class="app-name">T3 Sessions</span>
         <nav class="view-switcher" aria-label="Tree views">
           <button class="seg active" data-view="v1">Outline</button>
@@ -76,24 +102,6 @@
             <div class="fp-foot">
               <span class="fp-meta" id="fp-meta">—</span>
               <button class="fp-reset" id="fp-reset" disabled>Reset</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="filter-anchor" id="pending-anchor" hidden>
-          <button class="pending-btn" id="pending-btn" aria-expanded="false" aria-controls="pending-pop">
-            <span class="pending-dot"></span>
-            <span id="pending-label">0 pending</span>
-          </button>
-          <div class="filter-pop pending-pop" id="pending-pop" hidden>
-            <div class="fp-head">
-              <span class="fp-title">Queued T3 Actions</span>
-              <span class="fp-meta" id="pending-hint">Ask T3 agent to sync</span>
-            </div>
-            <div class="pending-list" id="pending-list"></div>
-            <div class="fp-foot">
-              <button class="fp-action" id="pending-copy">Copy for T3</button>
-              <button class="fp-reset" id="pending-clear">Clear</button>
             </div>
           </div>
         </div>

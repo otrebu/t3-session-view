@@ -1,15 +1,18 @@
 # T3 Session View
 
-A lightweight, zero-dependency local web app for visualizing and jumping between **T3 Code** sessions across local and linked remote environments, with **WebMCP** built in.
+A lightweight, zero-dependency local web app for watching and steering **T3 Code** sessions across your local machine and linked remote machines. It talks to T3 Code directly, with no agent or LLM in the loop, and has **WebMCP** built in.
 
 ## Features
 - **3 switchable tree views** (`1` Outline · `2` Spatial Graph · `3` Finder Miller Columns)
-- **Zero-modal jump into T3 Code Desktop** via `POST /api/focus-thread` → `t3code://threads/<environmentId>/<threadId>`
-- **Fast filtering** (`Live` / `Active` / `All`, plus a compact `Filters` popover (`f`) for Subagents, Machine, Status, and Recency, and `/` search)
-- **Live SSE updates** (`POST /api/state` broadcasts immediately to open tabs)
+- **Live data, LLM-free**: an MCP client polls T3 Code for every machine, and an optional push feed makes the local machine instant
+- **Right-click controls that act immediately**: settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and Quick Peek at the latest messages, on local and remote threads alike
+- **Zero-modal jump into T3 Code Desktop** via `t3code://threads/<environmentId>/<threadId>`
+- **Fast filtering** (`Live` / `Active` / `All`, a compact `Filters` popover (`f`) for Subagents, Machine, Status and Recency, and `/` search)
 - **WebMCP tool registry** (`navigator.modelContext` when available + `window.__webmcp` bridge)
 
 ## Setup
+
+Requires Node 24 or newer (built-in `fetch` and `WebSocket`; tested on 24 and 26). There is nothing to install.
 
 ```bash
 cp config.example.json config.local.json
@@ -19,9 +22,51 @@ npm run dev
 
 Open `http://localhost:4173/` in T3 Code's Preview pane or a side-by-side browser window.
 
-> `config.local.json` and `data/snapshot.json` are gitignored so machine IDs, friendly labels, and session snapshots stay local.
+### Connect to T3 Code
+
+Everything is behind the status pill at the top left.
+
+1. **Connect T3 (OAuth).** Click the pill, then `Connect T3 (OAuth)`. T3 Code shows its own approval page; approve it (choose full access if you want to message full-access threads) and you land back here. If the approval page stays blank inside an embedded preview, do this one step in a normal browser tab. The pill reads `Live · MCP`. T3 issues the token for about 30 days with no refresh, so repeat this when the pill says `Connect T3` again.
+2. **Enable Instant Push** (optional). Click the pill, then `Enable Instant Push`. This runs `t3 auth session issue --scope orchestration:read` once to get a read-only token for T3 Code's local push feed. The pill reads `Live · Push+MCP`, and local changes arrive as they happen instead of every couple of seconds.
+
+`Sync now` in the same popover forces a full refresh of every machine.
+
+## How it works
+
+| | Stage 1: MCP client | Stage 2: push feed |
+|---|---|---|
+| Module | `lib/t3-mcp.mjs` | `lib/t3-shell-feed.mjs` |
+| T3 Code door | Streamable HTTP MCP at `<t3-origin>/mcp` | WebSocket `orchestration.subscribeShell` at `<t3-origin>/ws` |
+| Credential | OAuth 2.1 + PKCE, approved in the browser | Read-only session token from the `t3` CLI |
+| Covers | Local and linked remote machines, all controls, Quick Peek | Local machine only, read-only |
+| Freshness | Polls about every 2 s locally and 5 s per remote, plus a full sweep each minute | Pushed as it happens |
+
+- The T3 Code server address is read from `~/.t3/userdata/server-runtime.json` on every connect, so a T3 restart on another port is picked up. Set `t3Origin` in `config.local.json` to pin it.
+- Polling only runs while at least one browser tab has the page open. With no tab open the server makes no requests.
+- While the push feed is connected, the local fast poll is paused and local rows come from the feed, which also knows about unread threads, pending approvals and titles being regenerated. If the feed drops or T3 Code changes its internal protocol, local polling resumes by itself and the pill falls back to `Live · MCP`.
+- The push feed uses T3 Code's internal WebSocket protocol, which can change between T3 Code releases. The MCP path is the documented one for outside clients and is all you need.
+- "LLM-free" describes this app's own plumbing. `Auto-rename` still asks T3 Code to run its title model, and sending a message starts a turn on that thread.
+
+## Privacy and security
+
+- `config.local.json` and everything under `data/` are gitignored: machine IDs, friendly labels, session snapshots, and the two credential files (`data/t3-mcp-token.json`, `data/t3-feed-token.json`, both written with mode `600`).
+- Credentials stay in the Node process. They are never sent to the browser, and T3 Code's `/mcp` endpoint refuses browser-origin requests anyway.
+- The server binds to loopback and refuses API requests whose `Origin` or `Host` is not this page.
+- To disconnect, delete the credential file and restart; revoke the sessions in T3 Code (`t3 auth session list`) if you want them gone server-side too.
 
 ## Endpoints
-- `GET /api/state` — Current snapshot, pending actions, and display config
-- `POST /api/state` — Push a fresh snapshot (`{ snapshot }`), persisted to `data/snapshot.json` and broadcast over SSE (`/api/events`)
-- `POST /api/focus-thread` — Validates `{ environmentId, threadId }` against the loaded snapshot and focuses that thread in T3 Code Desktop
+- `GET /api/state`: current snapshot, display config and live status
+- `GET /api/events`: Server-Sent Events (`snapshot`, `status`)
+- `POST /api/state`: push a snapshot by hand (`{ snapshot }`), useful for demos and tests; live sources overwrite it on their next change
+- `POST /api/focus-thread`: focus `{ environmentId, threadId }` in T3 Code Desktop
+- `POST /api/thread-show`: latest messages of a thread (Quick Peek)
+- `POST /api/thread-action`: run one control, `{ action, environmentId, threadId, payload }`
+- `GET /api/t3/status` · `POST /api/t3/connect` · `GET /oauth/callback` · `POST /api/t3/feed-connect` · `POST /api/t3/sync`
+
+## Tests
+
+```bash
+npm test
+```
+
+The tests start mock T3 Code OAuth, MCP and WebSocket servers on random loopback ports. They never contact a real T3 Code server and never create credentials.

@@ -3,7 +3,7 @@
   "host": "127.0.0.1",
   "t3BundleId": "com.t3tools.t3code",
   "t3Bin": "t3",
-  "controlThreadId": null,
+  "t3Origin": null,
   "environmentAliases": {
     "local-environment-id": "Local",
     "remote-environment-id": "Remote"

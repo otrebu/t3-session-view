@@ -30,8 +30,8 @@ function loadSavedFilters() {
 const state = {
   snapshot: null,
   environmentAliases: {},
-  hasControlThread: false,
-  pendingActions: [],
+  live: null,   // { mode, mcp: {...}, push: {...} } from the server; never contains credentials
+  sseOk: false,
   filter: localStorage.getItem('t3-scope') || 'active', // 'live' | 'active' | 'all'
   filters: loadSavedFilters(),
   search: '',
@@ -42,7 +42,16 @@ const state = {
 const stage = document.getElementById('view-stage');
 const searchInput = document.getElementById('global-search');
 const countPill = document.getElementById('count-pill');
-const sseDot = document.getElementById('sse-dot');
+const livePill = document.getElementById('live-pill');
+const liveDot = document.getElementById('live-dot');
+const liveLabel = document.getElementById('live-label');
+const livePop = document.getElementById('live-pop');
+const liveMcpState = document.getElementById('live-mcp-state');
+const liveMcpBtn = document.getElementById('live-mcp-btn');
+const livePushState = document.getElementById('live-push-state');
+const livePushBtn = document.getElementById('live-push-btn');
+const liveMeta = document.getElementById('live-meta');
+const liveSync = document.getElementById('live-sync');
 const toastEl = document.getElementById('toast');
 const filterBtn = document.getElementById('filter-btn');
 const filterPop = document.getElementById('filter-pop');
@@ -50,13 +59,6 @@ const filterBadge = document.getElementById('filter-badge');
 const fpMachines = document.getElementById('fp-machines');
 const fpMeta = document.getElementById('fp-meta');
 const fpReset = document.getElementById('fp-reset');
-const pendingAnchor = document.getElementById('pending-anchor');
-const pendingBtn = document.getElementById('pending-btn');
-const pendingPop = document.getElementById('pending-pop');
-const pendingLabel = document.getElementById('pending-label');
-const pendingList = document.getElementById('pending-list');
-const pendingCopy = document.getElementById('pending-copy');
-const pendingClear = document.getElementById('pending-clear');
 const ctxMenu = document.getElementById('ctx-menu');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalCard = document.getElementById('modal-card');
@@ -382,64 +384,137 @@ fpReset.addEventListener('click', () => {
 
 document.addEventListener('click', () => {
   if (!filterPop.hidden) setPopOpen(false);
-  if (!pendingPop.hidden) setPendingPopOpen(false);
+  if (!livePop.hidden) setLivePopOpen(false);
   if (!ctxMenu.hidden) closeCtxMenu();
 });
 
-// Quiet Pending Actions Popover
 function escHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 }
 
-function setPendingPopOpen(open) {
-  pendingPop.hidden = !open;
-  pendingBtn.setAttribute('aria-expanded', String(open));
+// Live status pill + popover (MCP sign-in, instant local push, manual sync)
+function setLivePopOpen(open) {
+  livePop.hidden = !open;
+  livePill.setAttribute('aria-expanded', String(open));
 }
 
-function renderPendingActions() {
-  const n = state.pendingActions.length;
-  pendingAnchor.hidden = n === 0;
-  pendingLabel.textContent = `${n} pending`;
-  if (n === 0) {
-    setPendingPopOpen(false);
-    return;
+function shortTime(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString([], { hour12: false });
+}
+
+function daysUntil(iso) {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime() - Date.now();
+  return Number.isNaN(ms) ? null : Math.floor(ms / (24 * 60 * 60 * 1000));
+}
+
+function renderLive() {
+  const live = state.live || {};
+  const mcp = live.mcp || {};
+  const push = live.push || {};
+  const mode = state.sseOk ? live.mode || 'offline' : 'down';
+  const mcpOn = mcp.state === 'connected';
+  const pushOn = push.state === 'connected';
+
+  liveLabel.textContent =
+    mode === 'down' ? 'Reconnecting…'
+    : mode === 'push+mcp' ? 'Live · Push+MCP'
+    : mode === 'mcp' ? 'Live · MCP'
+    : mode === 'push' ? 'Live · Push'
+    : 'Connect T3';
+  liveDot.classList.toggle('ok', mode === 'push+mcp' || mode === 'mcp' || mode === 'push');
+  liveDot.classList.toggle('off', mode === 'offline');
+  livePill.classList.toggle('needs-auth', mode === 'offline');
+
+  const machines = (mcp.environments || []).length;
+  const days = daysUntil(mcp.expiresAt);
+  liveMcpState.textContent = mcpOn
+    ? `Connected · ${machines} machine${machines === 1 ? '' : 's'}${days !== null && days <= 5 ? ` · expires in ${Math.max(days, 0)}d` : ''}`
+    : mcp.state === 'needsAuth' ? 'Sign-in expired'
+    : mcp.state === 'error' ? (mcp.lastError || 'Error')
+    : 'Not connected';
+  liveMcpState.title = mcp.lastError || '';
+  liveMcpBtn.textContent = mcpOn ? 'Reconnect' : 'Connect T3 (OAuth)';
+  liveMcpBtn.classList.toggle('quiet', mcpOn);
+
+  livePushState.textContent = pushOn ? 'Instant'
+    : push.state === 'connecting' ? 'Connecting…'
+    : push.state === 'fallback' ? (push.needsToken ? 'Token expired · polling' : 'Reconnecting · polling')
+    : mcpOn ? 'Off · polling ~2s' : 'Off';
+  livePushState.title = push.lastError || '';
+  livePushBtn.textContent = pushOn ? 'On' : 'Enable Instant Push';
+  livePushBtn.disabled = pushOn || push.state === 'connecting';
+  livePushBtn.classList.toggle('quiet', pushOn);
+
+  const synced = shortTime(pushOn ? push.lastEventAt || mcp.lastSyncAt : mcp.lastSyncAt);
+  liveMeta.textContent = synced ? `Updated ${synced}` : '—';
+  liveSync.disabled = !mcpOn;
+}
+
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {}
+  if (data.live) {
+    state.live = data.live;
+    renderLive();
   }
-  pendingList.innerHTML = state.pendingActions
-    .map(
-      (a) => `
-      <div class="pending-item">
-        <span class="pending-item-title" title="${escHtml(a.threadTitle || a.threadId)}">${escHtml(a.threadTitle || a.threadId)}</span>
-        <span class="pending-act-tag">${escHtml(a.action || a.type)}</span>
-      </div>`
-    )
-    .join('');
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
 }
 
-pendingBtn.addEventListener('click', (e) => {
+livePill.addEventListener('click', (e) => {
   e.stopPropagation();
   if (!filterPop.hidden) setPopOpen(false);
-  setPendingPopOpen(pendingPop.hidden);
+  setLivePopOpen(livePop.hidden);
 });
 
-pendingPop.addEventListener('click', (e) => e.stopPropagation());
+livePop.addEventListener('click', (e) => e.stopPropagation());
 
-pendingCopy.addEventListener('click', async () => {
-  const lines = [
-    'Apply my queued actions from t3-session-view (`consume_pending_actions`) and refresh the snapshot:',
-    ...state.pendingActions.map(
-      (a) => `- ${a.action || a.type}: ${a.threadTitle || a.threadId} (env=${a.environmentId}, thread=${a.threadId}${a.payload && Object.keys(a.payload).length ? `, payload=${JSON.stringify(a.payload)}` : ''})`
-    ),
-  ];
-  await navigator.clipboard?.writeText(lines.join('\n'));
-  showToast('Copied actions prompt — paste in T3 Code');
-  setPendingPopOpen(false);
+liveMcpBtn.addEventListener('click', async () => {
+  liveMcpBtn.disabled = true;
+  try {
+    const data = await postJson('/api/t3/connect');
+    // T3 Code's own approval page; it redirects back here when you approve.
+    location.href = data.authorizeUrl;
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+    liveMcpBtn.disabled = false;
+  }
 });
 
-pendingClear.addEventListener('click', async () => {
-  await fetch('/api/actions/clear', { method: 'POST' });
-  showToast('Cleared queued actions');
+livePushBtn.addEventListener('click', async () => {
+  livePushBtn.disabled = true;
+  livePushState.textContent = 'Connecting…';
+  try {
+    await postJson('/api/t3/feed-connect');
+    showToast('Instant local push is on');
+  } catch (err) {
+    showToast(`Push: ${err.message}`);
+  }
+  renderLive();
+});
+
+liveSync.addEventListener('click', async () => {
+  liveSync.disabled = true;
+  try {
+    const data = await postJson('/api/t3/sync');
+    const failed = (data.failed || []).length;
+    showToast(failed ? `Synced · ${failed} machine${failed === 1 ? '' : 's'} did not answer` : 'Synced with T3');
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+  renderLive();
 });
 
 // Modal helpers (Quick Peek, Send Message, Rename)
@@ -505,6 +580,8 @@ async function openQuickPeek(thread) {
   `;
   modalBackdrop.hidden = false;
   modalCard.querySelector('.modal-close').addEventListener('click', closeModal);
+  // The answer belongs to this modal only; if it was closed or replaced meanwhile, drop it.
+  const bodyEl = modalCard.querySelector('.modal-body');
 
   try {
     const res = await fetch('/api/thread-show', {
@@ -519,7 +596,7 @@ async function openQuickPeek(thread) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to read thread');
     const items = data.items || data.messages || [];
-    const bodyEl = modalCard.querySelector('.modal-body');
+    if (!bodyEl.isConnected) return;
     if (data.note) {
       bodyEl.innerHTML = `<div style="color:var(--fg-muted);font-size:12px;">${escHtml(data.note)}</div>`;
     } else if (!items.length) {
@@ -539,31 +616,25 @@ async function openQuickPeek(thread) {
         .join('');
     }
   } catch (err) {
-    modalCard.querySelector('.modal-body').innerHTML = `<div style="color:var(--danger);font-size:12px;">${escHtml(err.message)}</div>`;
+    if (bodyEl.isConnected) bodyEl.innerHTML = `<div style="color:var(--danger);font-size:12px;">${escHtml(err.message)}</div>`;
   }
 }
 
+const ACTION_DONE = {
+  settle: 'Settled', unsettle: 'Unsettled', pin: 'Pinned', unpin: 'Unpinned',
+  archive: 'Archived', snooze: 'Snoozed', unsnooze: 'Unsnoozed', mark_unread: 'Marked unread',
+  rename: 'Renamed', regenerate_title: 'Renaming', interrupt: 'Interrupted', send: 'Sent',
+};
+
 async function runThreadAction(thread, action, payload = {}) {
   try {
-    const res = await fetch('/api/thread-action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action,
-        environmentId: thread._env.environmentId,
-        threadId: thread.threadId,
-        payload,
-      }),
+    const data = await postJson('/api/thread-action', {
+      action,
+      environmentId: thread._env.environmentId,
+      threadId: thread.threadId,
+      payload,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Action failed');
-    const verb =
-      data.mode === 'cli'
-        ? 'Sent live via t3 CLI'
-        : data.mode === 'dispatched'
-        ? 'Dispatched to T3 control thread'
-        : 'Applied locally · queued for T3 sync';
-    showToast(`${action}: ${verb}`);
+    showToast(`${ACTION_DONE[action] || action} · ${thread.title}`);
     return data;
   } catch (err) {
     showToast(`Error: ${err.message}`);
@@ -584,33 +655,39 @@ function findThreadByIds(envId, threadId) {
 }
 
 function openCtxMenu(x, y, thread) {
-  const isLocal = thread._env.role === 'local';
   const isSub = isSubagentThread(thread);
   const isLive = isLiveStatus(thread.status);
   const alias = state.environmentAliases[thread._env.environmentId] || thread._env.label;
   const t3Url = `t3code://threads/${encodeURIComponent(thread._env.environmentId)}/${encodeURIComponent(thread.threadId)}`;
   const mdLink = `[${thread.title}](t3-thread://v2/${thread._env.environmentId}/${thread.threadId})`;
-  const modeTag = state.hasControlThread ? 'auto' : 'queue';
+  // Every control is a direct T3 MCP call, local or linked remote.
+  const modeTag = 'live';
+  const flags = [
+    thread.unread ? 'unread' : null,
+    thread.pendingRuntimeRequest ? 'needs input' : null,
+    thread.titleRegeneration ? 'renaming…' : null,
+    thread.snoozed ? 'snoozed' : null,
+  ].filter(Boolean);
 
   const items = [
     { id: 'open', label: 'Open in T3 Code', tag: '↗', live: true },
     ...(state.viewId === 'v2' ? [{ id: 'zoom-fit', label: 'Zoom to fit branch', tag: '⌖', live: true }] : []),
-    ...(isLocal ? [{ id: 'peek', label: 'Quick Peek', tag: 'live', live: true }] : []),
-    { id: 'send', label: 'Send message…', tag: isLocal ? 'live' : modeTag, live: isLocal },
+    { id: 'peek', label: 'Quick Peek', tag: modeTag, live: true },
+    { id: 'send', label: 'Send message…', tag: modeTag, live: true },
     { sep: true },
-    { id: thread.settled ? 'unsettle' : 'settle', label: thread.settled ? 'Unsettle' : 'Settle', tag: modeTag },
-    { id: thread.pinned ? 'unpin' : 'pin', label: thread.pinned ? 'Unpin' : 'Pin', tag: modeTag },
+    { id: thread.settled ? 'unsettle' : 'settle', label: thread.settled ? 'Unsettle' : 'Settle', tag: modeTag, live: true },
+    { id: thread.pinned ? 'unpin' : 'pin', label: thread.pinned ? 'Unpin' : 'Pin', tag: modeTag, live: true },
     ...(thread.snoozed
-      ? [{ id: 'unsnooze', label: 'Unsnooze', tag: modeTag }]
+      ? [{ id: 'unsnooze', label: 'Unsnooze', tag: modeTag, live: true }]
       : [
-          { id: 'snooze-1h', label: 'Snooze 1 hour', tag: modeTag },
-          { id: 'snooze-tomorrow', label: 'Snooze until tomorrow', tag: modeTag },
+          { id: 'snooze-1h', label: 'Snooze 1 hour', tag: modeTag, live: true },
+          { id: 'snooze-tomorrow', label: 'Snooze until tomorrow', tag: modeTag, live: true },
         ]),
-    { id: 'mark_unread', label: 'Mark unread', tag: modeTag },
-    { id: 'rename', label: 'Rename…', tag: modeTag },
-    { id: 'regenerate_title', label: 'Auto-rename', tag: modeTag },
-    ...(isLive ? [{ id: 'interrupt', label: isSub ? 'Cancel subagent' : 'Interrupt run', tag: modeTag, danger: true }] : []),
-    { id: 'archive', label: 'Archive', tag: modeTag, danger: true },
+    { id: 'mark_unread', label: 'Mark unread', tag: modeTag, live: true },
+    { id: 'rename', label: 'Rename…', tag: modeTag, live: true },
+    { id: 'regenerate_title', label: 'Auto-rename', tag: modeTag, live: true },
+    ...(isLive ? [{ id: 'interrupt', label: 'Interrupt run', tag: modeTag, live: true, danger: true }] : []),
+    { id: 'archive', label: 'Archive', tag: modeTag, live: true, danger: true },
     { sep: true },
     { id: 'copy-url', label: 'Copy t3code:// link' },
     { id: 'copy-md', label: 'Copy Chat Markdown link' },
@@ -620,7 +697,7 @@ function openCtxMenu(x, y, thread) {
   ctxMenu.innerHTML = `
     <div class="ctx-head">
       <div class="ctx-title">${escHtml(thread.title)}</div>
-      <div class="ctx-sub">${escHtml(alias)} · ${escHtml(thread.status || 'idle')}${isSub ? ' · subagent' : ''}</div>
+      <div class="ctx-sub">${escHtml(alias)} · ${escHtml(thread.status || 'idle')}${isSub ? ' · subagent' : ''}${flags.length ? ` · ${escHtml(flags.join(' · '))}` : ''}</div>
     </div>
     ${items
       .map((it) =>
@@ -659,7 +736,7 @@ function openCtxMenu(x, y, thread) {
         title: `Send to: ${thread.title}`,
         placeholder: 'Write a message… (Cmd/Ctrl+Enter to send)',
         multiline: true,
-        submitLabel: isLocal ? 'Send live' : 'Queue send',
+        submitLabel: 'Send',
       });
       if (text) await runThreadAction(thread, 'send', { text });
     } else if (cmd === 'rename') {
@@ -701,7 +778,7 @@ stage.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   e.stopPropagation();
   if (!filterPop.hidden) setPopOpen(false);
-  if (!pendingPop.hidden) setPendingPopOpen(false);
+  if (!livePop.hidden) setLivePopOpen(false);
   openCtxMenu(e.clientX, e.clientY, thread);
 });
 
@@ -723,8 +800,8 @@ window.addEventListener('keydown', (e) => {
     closeCtxMenu();
     return;
   }
-  if (e.key === 'Escape' && !pendingPop.hidden) {
-    setPendingPopOpen(false);
+  if (e.key === 'Escape' && !livePop.hidden) {
+    setLivePopOpen(false);
     return;
   }
   if (e.key === 'Escape' && !filterPop.hidden) {
@@ -805,6 +882,8 @@ webmcp.registerTool({
       status: t.status,
       settled: t.settled,
       parentThreadId: t.parentThreadId,
+      unread: t.unread,
+      needsInput: t.pendingRuntimeRequest ? true : undefined,
     })),
 });
 
@@ -824,11 +903,27 @@ webmcp.registerTool({
 });
 
 webmcp.registerTool({
-  name: 'consume_pending_actions',
-  description: 'Pop all user-queued thread actions (settle, archive, pin, snooze, rename, interrupt, send) for T3 Code execution.',
-  execute: async () => {
-    const res = await fetch('/api/actions/clear', { method: 'POST' });
-    return await res.json();
+  name: 'thread_action',
+  description: 'Run a live T3 Code thread control directly (no agent in between): settle, unsettle, pin, unpin, archive, snooze, unsnooze, mark_unread, rename, regenerate_title, interrupt, or send.',
+  inputSchema: {
+    type: 'object',
+    required: ['threadId', 'action'],
+    properties: {
+      threadId: { type: 'string' },
+      action: {
+        type: 'string',
+        enum: ['settle', 'unsettle', 'pin', 'unpin', 'archive', 'snooze', 'unsnooze', 'mark_unread', 'rename', 'regenerate_title', 'interrupt', 'send'],
+      },
+      payload: {
+        type: 'object',
+        description: 'rename: { title } · snooze: { snoozedUntil } · send: { text }',
+      },
+    },
+  },
+  execute: async ({ threadId, action, payload = {} }) => {
+    const found = getAllThreads().find((t) => t.threadId === threadId);
+    if (!found) throw new Error(`Thread not found: ${threadId}`);
+    return await runThreadAction(found, action, payload);
   },
 });
 
@@ -837,36 +932,35 @@ async function boot() {
   const data = await res.json();
   state.snapshot = data.snapshot;
   state.environmentAliases = data.config?.environmentAliases || {};
-  state.hasControlThread = Boolean(data.config?.hasControlThread);
-  state.pendingActions = data.pendingActions || [];
+  state.live = data.live || null;
   populateMachinePills();
-  renderPendingActions();
+  renderLive();
   updateSummary();
   await mountView(state.viewId);
 
   const ev = new EventSource('/api/events');
-  ev.addEventListener('connected', () => {
-    sseDot.classList.add('ok');
-    sseDot.title = 'SSE live';
+  ev.addEventListener('connected', (e) => {
+    state.sseOk = true;
+    try {
+      state.live = JSON.parse(e.data).live || state.live;
+    } catch {}
+    renderLive();
   });
   ev.addEventListener('snapshot', (e) => {
     const next = JSON.parse(e.data);
     state.snapshot = next.snapshot;
-    if (Array.isArray(next.pendingActions)) {
-      state.pendingActions = next.pendingActions;
-      renderPendingActions();
-    }
+    if (next.live) state.live = next.live;
     populateMachinePills();
+    renderLive();
     notifyView();
   });
-  ev.addEventListener('actions', (e) => {
-    const next = JSON.parse(e.data);
-    state.pendingActions = next.actions || [];
-    renderPendingActions();
+  ev.addEventListener('status', (e) => {
+    state.live = JSON.parse(e.data);
+    renderLive();
   });
   ev.onerror = () => {
-    sseDot.classList.remove('ok');
-    sseDot.title = 'SSE reconnecting…';
+    state.sseOk = false;
+    renderLive();
   };
 }
 

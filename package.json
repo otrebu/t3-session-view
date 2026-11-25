@@ -3,9 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local T3 Code multi-environment session tree & WebMCP prototype",
+  "description": "Local, LLM-free live interface for T3 Code sessions across machines (MCP + push feed, WebMCP)",
   "scripts": {
     "dev": "node server.mjs",
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=24"
   }
 }
