@@ -91,9 +91,10 @@ function getAllThreads(snap = state.snapshot) {
 }
 
 function isSubagentThread(t) {
+  if (t.relationshipToParent === 'launched' || t.relationshipToParent === 'fork') return false;
   return Boolean(
-    t.parentThreadId ||
     t.relationshipToParent === 'subagent' ||
+    t.parentThreadId ||
     t.delegatedFrom
   );
 }
@@ -149,7 +150,8 @@ function buildFilteredSnapshot() {
         if (state.filter === 'active') {
           if (t.settled) continue;
           // Hide finished subagents/remote-delegations whose parent thread is already settled
-          if (!isLiveStatus(t.status) && hasSettledAncestor(t)) continue;
+          // (keep independent launched/forked threads even if their launcher was settled)
+          if (isSubagentThread(t) && !isLiveStatus(t.status) && hasSettledAncestor(t)) continue;
         }
         if (state.filter === 'live' && !isLiveStatus(t.status)) continue;
 

@@ -166,6 +166,10 @@ function backfillEnvironment(primary, secondary) {
       for (const [key, value] of Object.entries(fallback)) {
         if (merged[key] === undefined) merged[key] = value;
       }
+      if (!merged.parentThreadId && fallback.relationshipToParent === 'launched' && fallback.parentThreadId) {
+        merged.parentThreadId = fallback.parentThreadId;
+        merged.relationshipToParent = 'launched';
+      }
       return merged;
     }),
   };
@@ -255,11 +259,22 @@ export async function startServer(options = {}) {
   let optimistic = []; // accepted actions shown until their source confirms (short TTL)
   const authReturnOrigins = new Map(); // OAuth state → page origin that started the sign-in
 
+  const initialLaunchedFrom = {};
+  for (const env of state.snapshot.environments || []) {
+    for (const t of env.threads || []) {
+      if (t.relationshipToParent === 'launched') {
+        const pid = t.parentThreadId || t.delegatedFrom?.threadId;
+        if (pid) initialLaunchedFrom[t.threadId] = pid;
+      }
+    }
+  }
+
   mcp = createT3Mcp({
     tokenFile: path.join(dataDir, 't3-mcp-token.json'),
     getRedirectUri: () => `http://127.0.0.1:${PORT}/oauth/callback`,
     origin: config.t3Origin || undefined,
     runtimeFile: options.runtimeFile,
+    initialLaunchedFrom,
     getClientCount: () => sseClients.size,
     isLocalPushActive: () => Boolean(feed?.isConnected()),
     onEnvironments: () => recompose('mcp'),
@@ -435,6 +450,38 @@ export async function startServer(options = {}) {
     let next = [];
     if (local) next.push(local);
     next.push(...[...remotes.values()].sort((a, b) => (a.environmentId < b.environmentId ? -1 : 1)));
+
+    // Resolve cross-machine launched threads: if a `launched` thread's parentThreadId
+    // lives on a different environment, express it as `delegatedFrom` so all views link it cleanly.
+    const threadOwner = new Map();
+    for (const env of next) {
+      for (const t of env.threads || []) {
+        threadOwner.set(t.threadId, { environmentId: env.environmentId, title: t.title });
+      }
+    }
+    next = next.map((env) => {
+      const localIds = new Set((env.threads || []).map((t) => t.threadId));
+      let modified = false;
+      const mappedThreads = (env.threads || []).map((t) => {
+        if (t.relationshipToParent === 'launched' && t.parentThreadId && !localIds.has(t.parentThreadId)) {
+          const owner = threadOwner.get(t.parentThreadId);
+          if (owner && owner.environmentId !== env.environmentId) {
+            modified = true;
+            return {
+              ...t,
+              parentThreadId: null,
+              delegatedFrom: {
+                environmentId: owner.environmentId,
+                threadId: t.parentThreadId,
+                title: owner.title || null,
+              },
+            };
+          }
+        }
+        return t;
+      });
+      return modified ? { ...env, threads: mappedThreads } : env;
+    });
 
     const now = Date.now();
     optimistic = optimistic.filter((entry) => entry.until > now);

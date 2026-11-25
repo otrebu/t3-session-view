@@ -184,12 +184,15 @@ export function createMockT3Mcp(options = {}) {
     },
     t3_thread_read(args) {
       const thread = findThread(args);
+      const firstItem = { position: 0, itemId: 'item-1', createdBy: 'user', type: 'user_message', status: 'completed', text: 'Hello', updatedAt: thread.createdAt };
+      if (thread.senderThreadId) firstItem.senderThreadId = thread.senderThreadId;
       const items = [
-        { position: 0, itemId: 'item-1', createdBy: 'user', type: 'user_message', status: 'completed', text: 'Hello', updatedAt: thread.createdAt },
+        firstItem,
         { position: 1, itemId: 'item-2', createdBy: 'agent', type: 'assistant_message', status: 'completed', text: 'Hi there', updatedAt: thread.updatedAt },
       ];
       const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : items.length;
-      return { thread: structuredClone(thread), recentRuns: [], items: items.slice(-limit), nextPosition: 2, hasMore: false, earlierPosition: null };
+      const sliced = args.afterPosition === -1 ? items.slice(0, limit) : items.slice(-limit);
+      return { thread: structuredClone(thread), recentRuns: [], items: sliced, nextPosition: 2, hasMore: false, earlierPosition: null };
     },
     t3_thread_organize(args) {
       const thread = findThread(args);

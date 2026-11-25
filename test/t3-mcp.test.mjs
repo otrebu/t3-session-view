@@ -588,4 +588,45 @@ describe('sync and poller', () => {
     await sleep(100);
     assert.equal(mock.requests.length, n);
   });
+
+  test('resolves senderThreadId for mcp-launched threads once and nests them as launched', async () => {
+    mock.state.data.environments['env-local-1'].threads.push({
+      threadId: 'mcp:launch:child-launched-1',
+      projectId: 'proj-a',
+      title: 'Launched feature thread',
+      createdBy: 'agent',
+      creationSource: 'mcp',
+      status: 'completed',
+      model: 'mock-model',
+      providerInstanceId: 'mock',
+      settled: false,
+      pinned: false,
+      snoozed: false,
+      snoozedUntil: null,
+      itemCount: 4,
+      pullRequestCount: 0,
+      openPullRequestCount: 0,
+      createdAt: '2026-11-24T12:05:00.000Z',
+      updatedAt: '2026-11-24T12:06:00.000Z',
+      parentThreadId: null,
+      relationshipToParent: null,
+      delegatedFrom: null,
+      pendingBackgroundTasks: [],
+      senderThreadId: 'thread-a',
+    });
+
+    const ctx = await newClient({ clientCount: 1, intervals: { linksMs: 10000, localFastMs: 25, localFullMs: 60000, remoteFastMs: 60000, remoteFullMs: 60000 } });
+    ctx.client.start();
+    await waitFor(() => {
+      const local = ctx.client.getEnvironments().find((e) => e.environmentId === 'env-local-1');
+      const launched = local?.threads?.find((t) => t.threadId === 'mcp:launch:child-launched-1');
+      return launched?.parentThreadId === 'thread-a' && launched?.relationshipToParent === 'launched';
+    }, { message: 'launched thread nested under senderThreadId' });
+
+    const readsBefore = mock.calls.filter((c) => c.name === 't3_thread_read' && c.args.threadId === 'mcp:launch:child-launched-1').length;
+    assert.equal(readsBefore, 1);
+    await sleep(80);
+    const readsAfter = mock.calls.filter((c) => c.name === 't3_thread_read' && c.args.threadId === 'mcp:launch:child-launched-1').length;
+    assert.equal(readsAfter, 1, 'cached senderThreadId should not be re-fetched on later polls');
+  });
 });
