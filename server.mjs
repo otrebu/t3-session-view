@@ -119,18 +119,66 @@ function applyOptimisticAction(match, action, payload = {}) {
 }
 
 function formatControlPrompt(entry) {
-  const parts = [
-    `Apply this T3 Code thread action from t3-session-view:`,
+  const isRemote = Boolean(entry.environmentId && entry.environmentRole !== 'local');
+  const envArg = isRemote ? `, environmentId: "${entry.environmentId}"` : '';
+  const patchUrl = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}/api/thread-patch`;
+
+  const lines = [
+    `Execute this single T3 Code thread action from t3-session-view and reply in 1 line:`,
     `- action: ${entry.action}`,
-    `- environmentId: ${entry.environmentId}`,
+    `- environmentId: ${entry.environmentId}${isRemote ? ' (remote — pass environmentId to the MCP tool)' : ' (local)'}`,
     `- threadId: ${entry.threadId}`,
-    `- title: ${entry.threadTitle || ''}`,
+    `- currentTitle: ${entry.threadTitle || ''}`,
   ];
   if (entry.payload && Object.keys(entry.payload).length) {
-    parts.push(`- payload: ${JSON.stringify(entry.payload)}`);
+    lines.push(`- payload: ${JSON.stringify(entry.payload)}`);
   }
-  parts.push(`Use the matching t3-code MCP tool (t3_thread_organize / t3_thread_update / t3_thread_interrupt / task_cancel / t3_thread_send).`);
-  return parts.join('\n');
+
+  switch (entry.action) {
+    case 'regenerate_title':
+      lines.push(
+        `1. Call t3_thread_update({ action: "regenerate_title", threadId: "${entry.threadId}"${envArg} }).`,
+        `2. Wait briefly if regeneration is async, call t3_thread_read({ threadId: "${entry.threadId}"${envArg}, limit: 1 }) to read the updated thread.title.`,
+        `3. Push the updated title back to the UI with:`,
+        `curl -sS -X POST "${patchUrl}" -H 'Content-Type: application/json' -d '{"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"title":"<NEW_TITLE>"}}'`
+      );
+      break;
+    case 'rename':
+      lines.push(
+        `1. Call t3_thread_update({ action: "rename", threadId: "${entry.threadId}", title: ${JSON.stringify(entry.payload?.title || '')}${envArg} }).`,
+        `2. Confirm via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"title":${JSON.stringify(entry.payload?.title || '')}}}.`
+      );
+      break;
+    case 'settle':
+    case 'unsettle':
+    case 'pin':
+    case 'unpin':
+    case 'archive':
+    case 'snooze':
+    case 'unsnooze':
+    case 'mark_unread':
+      lines.push(
+        `1. Call t3_thread_organize({ action: "${entry.action}", threadId: "${entry.threadId}"${entry.payload?.snoozedUntil ? `, snoozedUntil: ${JSON.stringify(entry.payload.snoozedUntil)}` : ''}${envArg} }).`,
+        entry.action === 'archive'
+          ? `2. Confirm removal via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","remove":true}.`
+          : `2. No extra snapshot push needed unless the organize call failed.`
+      );
+      break;
+    case 'interrupt':
+      lines.push(
+        `1. Call t3_thread_interrupt({ threadId: "${entry.threadId}"${envArg} }) (or task_cancel if it is a delegated child task).`,
+        `2. Push status update via curl POST "${patchUrl}" with {"environmentId":"${entry.environmentId}","threadId":"${entry.threadId}","patch":{"status":"interrupted"}}.`
+      );
+      break;
+    case 'send':
+      lines.push(
+        `1. Call t3_thread_send({ threadId: "${entry.threadId}", message: ${JSON.stringify(entry.payload?.text || '')}${envArg} }).`
+      );
+      break;
+    default:
+      lines.push(`Use the matching t3-code MCP tool.`);
+  }
+  return lines.join('\n');
 }
 
 function findKnownThread(environmentId, threadId) {
@@ -368,6 +416,7 @@ const handleRequest = async (req, res) => {
         type: action,
         environmentId,
         environmentLabel: match.env.label,
+        environmentRole: match.env.role,
         threadId,
         threadTitle: match.thread.title,
         isSubagent: Boolean(match.thread.parentThreadId || match.thread.relationshipToParent === 'subagent'),
@@ -387,6 +436,30 @@ const handleRequest = async (req, res) => {
       state.pendingActions.push(entry);
       broadcast('actions', { actions: state.pendingActions });
       return sendJson(res, 200, { ok: true, mode: 'queued', entry });
+    }
+
+    if (pathname === '/api/thread-patch' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if (origin && !ALLOWED_ORIGINS.has(origin)) {
+        return sendJson(res, 403, { error: 'Forbidden origin' });
+      }
+      const { environmentId, threadId, patch, remove } = (await readJsonBody(req)) || {};
+      const match = findKnownThread(environmentId, threadId);
+      if (!match) {
+        return sendJson(res, 404, { error: 'Unknown environmentId or threadId' });
+      }
+      if (remove) {
+        match.env.threads = (match.env.threads || []).filter((t) => t.threadId !== threadId);
+      } else if (patch && typeof patch === 'object') {
+        const ALLOWED_PATCH_KEYS = ['title', 'status', 'settled', 'pinned', 'snoozed', 'snoozedUntil', 'updatedAt'];
+        for (const k of ALLOWED_PATCH_KEYS) {
+          if (patch[k] !== undefined) match.thread[k] = patch[k];
+        }
+      }
+      state.updatedAt = new Date().toISOString();
+      saveSnapshot(state.snapshot);
+      broadcast('snapshot', state);
+      return sendJson(res, 200, { ok: true, updatedAt: state.updatedAt });
     }
 
     if (pathname === '/api/actions' && req.method === 'GET') {
