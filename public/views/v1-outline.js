@@ -585,6 +585,8 @@ export default {
       row.setAttribute('aria-level', String(depth + 2));
       if (hasChildren) row.setAttribute('aria-expanded', String(!nodeCollapsed));
       row.dataset.key = node.key;
+      row.dataset.threadId = node.thread.threadId;
+      row.dataset.envId = node.env.environmentId;
 
       // Orthogonal SVG guide columns connecting parent -> this row
       row.appendChild(createGuides(ancestorRails, isLast, rowH, node.isRemoteChild));

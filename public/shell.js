@@ -30,6 +30,8 @@ function loadSavedFilters() {
 const state = {
   snapshot: null,
   environmentAliases: {},
+  hasControlThread: false,
+  pendingActions: [],
   filter: localStorage.getItem('t3-scope') || 'active', // 'live' | 'active' | 'all'
   filters: loadSavedFilters(),
   search: '',
@@ -48,6 +50,16 @@ const filterBadge = document.getElementById('filter-badge');
 const fpMachines = document.getElementById('fp-machines');
 const fpMeta = document.getElementById('fp-meta');
 const fpReset = document.getElementById('fp-reset');
+const pendingAnchor = document.getElementById('pending-anchor');
+const pendingBtn = document.getElementById('pending-btn');
+const pendingPop = document.getElementById('pending-pop');
+const pendingLabel = document.getElementById('pending-label');
+const pendingList = document.getElementById('pending-list');
+const pendingCopy = document.getElementById('pending-copy');
+const pendingClear = document.getElementById('pending-clear');
+const ctxMenu = document.getElementById('ctx-menu');
+const modalBackdrop = document.getElementById('modal-backdrop');
+const modalCard = document.getElementById('modal-card');
 let toastTimer = null;
 
 function resolveInitialView() {
@@ -102,6 +114,27 @@ function buildFilteredSnapshot() {
   const now = Date.now();
   const maxAge = RECENCY_MS[state.filters.recency] || null;
 
+  // Global thread index across all environments so cross-machine delegatedFrom parents are resolved
+  const globalById = new Map();
+  for (const env of state.snapshot.environments || []) {
+    for (const t of env.threads || []) {
+      globalById.set(t.threadId, t);
+    }
+  }
+
+  function hasSettledAncestor(t) {
+    let curPid = t.parentThreadId || t.delegatedFrom?.threadId || null;
+    const seen = new Set([t.threadId]);
+    while (curPid && !seen.has(curPid)) {
+      seen.add(curPid);
+      const parent = globalById.get(curPid);
+      if (!parent) break;
+      if (parent.settled) return true;
+      curPid = parent.parentThreadId || parent.delegatedFrom?.threadId || null;
+    }
+    return false;
+  }
+
   const environments = (state.snapshot.environments || [])
     .filter((env) => state.filters.machine === 'all' || env.environmentId === state.filters.machine)
     .map((env) => {
@@ -111,7 +144,11 @@ function buildFilteredSnapshot() {
       // Step 1: Decide which threads directly match the scope + extra filters
       const matched = new Set();
       for (const t of threads) {
-        if (state.filter === 'active' && t.settled) continue;
+        if (state.filter === 'active') {
+          if (t.settled) continue;
+          // Hide finished subagents/remote-delegations whose parent thread is already settled
+          if (!isLiveStatus(t.status) && hasSettledAncestor(t)) continue;
+        }
         if (state.filter === 'live' && !isLiveStatus(t.status)) continue;
 
         const isSub = isSubagentThread(t);
@@ -345,7 +382,331 @@ fpReset.addEventListener('click', () => {
 
 document.addEventListener('click', () => {
   if (!filterPop.hidden) setPopOpen(false);
+  if (!pendingPop.hidden) setPendingPopOpen(false);
+  if (!ctxMenu.hidden) closeCtxMenu();
 });
+
+// Quiet Pending Actions Popover
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function setPendingPopOpen(open) {
+  pendingPop.hidden = !open;
+  pendingBtn.setAttribute('aria-expanded', String(open));
+}
+
+function renderPendingActions() {
+  const n = state.pendingActions.length;
+  pendingAnchor.hidden = n === 0;
+  pendingLabel.textContent = `${n} pending`;
+  if (n === 0) {
+    setPendingPopOpen(false);
+    return;
+  }
+  pendingList.innerHTML = state.pendingActions
+    .map(
+      (a) => `
+      <div class="pending-item">
+        <span class="pending-item-title" title="${escHtml(a.threadTitle || a.threadId)}">${escHtml(a.threadTitle || a.threadId)}</span>
+        <span class="pending-act-tag">${escHtml(a.action || a.type)}</span>
+      </div>`
+    )
+    .join('');
+}
+
+pendingBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!filterPop.hidden) setPopOpen(false);
+  setPendingPopOpen(pendingPop.hidden);
+});
+
+pendingPop.addEventListener('click', (e) => e.stopPropagation());
+
+pendingCopy.addEventListener('click', async () => {
+  const lines = [
+    'Apply my queued actions from t3-session-view (`consume_pending_actions`) and refresh the snapshot:',
+    ...state.pendingActions.map(
+      (a) => `- ${a.action || a.type}: ${a.threadTitle || a.threadId} (env=${a.environmentId}, thread=${a.threadId}${a.payload && Object.keys(a.payload).length ? `, payload=${JSON.stringify(a.payload)}` : ''})`
+    ),
+  ];
+  await navigator.clipboard?.writeText(lines.join('\n'));
+  showToast('Copied actions prompt — paste in T3 Code');
+  setPendingPopOpen(false);
+});
+
+pendingClear.addEventListener('click', async () => {
+  await fetch('/api/actions/clear', { method: 'POST' });
+  showToast('Cleared queued actions');
+});
+
+// Modal helpers (Quick Peek, Send Message, Rename)
+function closeModal() {
+  modalBackdrop.hidden = true;
+  modalCard.innerHTML = '';
+}
+
+modalBackdrop.addEventListener('click', (e) => {
+  if (e.target === modalBackdrop) closeModal();
+});
+
+function openPromptModal({ title, placeholder, initialValue = '', multiline = false, submitLabel = 'Apply' }) {
+  return new Promise((resolve) => {
+    modalCard.innerHTML = `
+      <div class="modal-head">
+        <span class="modal-title">${escHtml(title)}</span>
+        <button class="modal-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        ${
+          multiline
+            ? `<textarea class="modal-input" id="m-in" rows="4" placeholder="${escHtml(placeholder)}">${escHtml(initialValue)}</textarea>`
+            : `<input class="modal-input" id="m-in" type="text" placeholder="${escHtml(placeholder)}" value="${escHtml(initialValue)}" />`
+        }
+      </div>
+      <div class="modal-foot">
+        <button class="modal-btn" type="button" id="m-cancel">Cancel</button>
+        <button class="modal-btn primary" type="button" id="m-ok">${escHtml(submitLabel)}</button>
+      </div>
+    `;
+    modalBackdrop.hidden = false;
+    const input = modalCard.querySelector('#m-in');
+    input.focus();
+    if (!multiline) input.select();
+
+    const finish = (val) => {
+      closeModal();
+      resolve(val);
+    };
+    modalCard.querySelector('.modal-close').addEventListener('click', () => finish(null));
+    modalCard.querySelector('#m-cancel').addEventListener('click', () => finish(null));
+    modalCard.querySelector('#m-ok').addEventListener('click', () => finish(input.value.trim() || null));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') finish(null);
+      if (e.key === 'Enter' && (!multiline || e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        finish(input.value.trim() || null);
+      }
+    });
+  });
+}
+
+async function openQuickPeek(thread) {
+  modalCard.innerHTML = `
+    <div class="modal-head">
+      <span class="modal-title">${escHtml(thread.title)}</span>
+      <button class="modal-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div style="color:var(--fg-muted);font-size:12px;">Loading latest messages…</div>
+    </div>
+  `;
+  modalBackdrop.hidden = false;
+  modalCard.querySelector('.modal-close').addEventListener('click', closeModal);
+
+  try {
+    const res = await fetch('/api/thread-show', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        environmentId: thread._env.environmentId,
+        threadId: thread.threadId,
+        messages: 6,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to read thread');
+    const items = data.items || data.messages || [];
+    const bodyEl = modalCard.querySelector('.modal-body');
+    if (data.note) {
+      bodyEl.innerHTML = `<div style="color:var(--fg-muted);font-size:12px;">${escHtml(data.note)}</div>`;
+    } else if (!items.length) {
+      bodyEl.innerHTML = `<div style="color:var(--fg-muted);font-size:12px;">No messages found.</div>`;
+    } else {
+      bodyEl.innerHTML = items
+        .map(
+          (m) => `
+          <div class="peek-msg">
+            <div class="peek-meta">
+              <span>${escHtml(m.createdBy || m.role || m.type || 'message')}</span>
+              <span>${escHtml((m.updatedAt || m.createdAt || '').slice(0, 19).replace('T', ' '))}</span>
+            </div>
+            <div class="peek-text">${escHtml(m.text || m.content || '')}</div>
+          </div>`
+        )
+        .join('');
+    }
+  } catch (err) {
+    modalCard.querySelector('.modal-body').innerHTML = `<div style="color:var(--danger);font-size:12px;">${escHtml(err.message)}</div>`;
+  }
+}
+
+async function runThreadAction(thread, action, payload = {}) {
+  try {
+    const res = await fetch('/api/thread-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action,
+        environmentId: thread._env.environmentId,
+        threadId: thread.threadId,
+        payload,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Action failed');
+    const verb =
+      data.mode === 'cli'
+        ? 'Sent live via t3 CLI'
+        : data.mode === 'dispatched'
+        ? 'Dispatched to T3 control thread'
+        : 'Applied locally · queued for T3 sync';
+    showToast(`${action}: ${verb}`);
+    return data;
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+    throw err;
+  }
+}
+
+// Right-Click Context Menu (works across Outline, Graph & Columns)
+function closeCtxMenu() {
+  ctxMenu.hidden = true;
+  ctxMenu.innerHTML = '';
+}
+
+function findThreadByIds(envId, threadId) {
+  return getAllThreads().find(
+    (t) => t.threadId === threadId && (!envId || t._env.environmentId === envId)
+  ) || null;
+}
+
+function openCtxMenu(x, y, thread) {
+  const isLocal = thread._env.role === 'local';
+  const isSub = isSubagentThread(thread);
+  const isLive = isLiveStatus(thread.status);
+  const alias = state.environmentAliases[thread._env.environmentId] || thread._env.label;
+  const t3Url = `t3code://threads/${encodeURIComponent(thread._env.environmentId)}/${encodeURIComponent(thread.threadId)}`;
+  const mdLink = `[${thread.title}](t3-thread://v2/${thread._env.environmentId}/${thread.threadId})`;
+  const modeTag = state.hasControlThread ? 'auto' : 'queue';
+
+  const items = [
+    { id: 'open', label: 'Open in T3 Code', tag: '↗', live: true },
+    ...(state.viewId === 'v2' ? [{ id: 'zoom-fit', label: 'Zoom to fit branch', tag: '⌖', live: true }] : []),
+    ...(isLocal ? [{ id: 'peek', label: 'Quick Peek', tag: 'live', live: true }] : []),
+    { id: 'send', label: 'Send message…', tag: isLocal ? 'live' : modeTag, live: isLocal },
+    { sep: true },
+    { id: thread.settled ? 'unsettle' : 'settle', label: thread.settled ? 'Unsettle' : 'Settle', tag: modeTag },
+    { id: thread.pinned ? 'unpin' : 'pin', label: thread.pinned ? 'Unpin' : 'Pin', tag: modeTag },
+    ...(thread.snoozed
+      ? [{ id: 'unsnooze', label: 'Unsnooze', tag: modeTag }]
+      : [
+          { id: 'snooze-1h', label: 'Snooze 1 hour', tag: modeTag },
+          { id: 'snooze-tomorrow', label: 'Snooze until tomorrow', tag: modeTag },
+        ]),
+    { id: 'mark_unread', label: 'Mark unread', tag: modeTag },
+    { id: 'rename', label: 'Rename…', tag: modeTag },
+    ...(isLive ? [{ id: 'interrupt', label: isSub ? 'Cancel subagent' : 'Interrupt run', tag: modeTag, danger: true }] : []),
+    { id: 'archive', label: 'Archive', tag: modeTag, danger: true },
+    { sep: true },
+    { id: 'copy-url', label: 'Copy t3code:// link' },
+    { id: 'copy-md', label: 'Copy Chat Markdown link' },
+    { id: 'copy-id', label: 'Copy Thread ID' },
+  ];
+
+  ctxMenu.innerHTML = `
+    <div class="ctx-head">
+      <div class="ctx-title">${escHtml(thread.title)}</div>
+      <div class="ctx-sub">${escHtml(alias)} · ${escHtml(thread.status || 'idle')}${isSub ? ' · subagent' : ''}</div>
+    </div>
+    ${items
+      .map((it) =>
+        it.sep
+          ? '<div class="ctx-sep"></div>'
+          : `<button class="ctx-item${it.danger ? ' danger' : ''}" type="button" role="menuitem" data-ctx="${escHtml(it.id)}">
+               <span>${escHtml(it.label)}</span>
+               ${it.tag ? `<span class="ctx-tag${it.live ? ' live' : ''}">${escHtml(it.tag)}</span>` : ''}
+             </button>`
+      )
+      .join('')}
+  `;
+
+  ctxMenu.hidden = false;
+  const rect = ctxMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  ctxMenu.style.left = `${Math.max(8, left)}px`;
+  ctxMenu.style.top = `${Math.max(8, top)}px`;
+
+  ctxMenu.onclick = async (ev) => {
+    ev.stopPropagation();
+    const btn = ev.target.closest('[data-ctx]');
+    if (!btn) return;
+    const cmd = btn.dataset.ctx;
+    closeCtxMenu();
+
+    if (cmd === 'open') {
+      focusThread(thread._env.environmentId, thread.threadId, thread.title);
+    } else if (cmd === 'zoom-fit') {
+      state.activeInstance?.zoomToThread?.(thread._env.environmentId, thread.threadId);
+    } else if (cmd === 'peek') {
+      openQuickPeek(thread);
+    } else if (cmd === 'send') {
+      const text = await openPromptModal({
+        title: `Send to: ${thread.title}`,
+        placeholder: 'Write a message… (Cmd/Ctrl+Enter to send)',
+        multiline: true,
+        submitLabel: isLocal ? 'Send live' : 'Queue send',
+      });
+      if (text) await runThreadAction(thread, 'send', { text });
+    } else if (cmd === 'rename') {
+      const title = await openPromptModal({
+        title: 'Rename thread',
+        placeholder: 'New thread title…',
+        initialValue: thread.title,
+        submitLabel: 'Rename',
+      });
+      if (title && title !== thread.title) await runThreadAction(thread, 'rename', { title });
+    } else if (cmd === 'snooze-1h') {
+      const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      await runThreadAction(thread, 'snooze', { snoozedUntil: until });
+    } else if (cmd === 'snooze-tomorrow') {
+      const d = new Date();
+      d.setDate(d.getDate() + 1);
+      d.setHours(9, 0, 0, 0);
+      await runThreadAction(thread, 'snooze', { snoozedUntil: d.toISOString() });
+    } else if (cmd === 'copy-url') {
+      await navigator.clipboard?.writeText(t3Url);
+      showToast('Copied t3code:// link');
+    } else if (cmd === 'copy-md') {
+      await navigator.clipboard?.writeText(mdLink);
+      showToast('Copied Markdown link');
+    } else if (cmd === 'copy-id') {
+      await navigator.clipboard?.writeText(thread.threadId);
+      showToast('Copied Thread ID');
+    } else {
+      await runThreadAction(thread, cmd);
+    }
+  };
+}
+
+stage.addEventListener('contextmenu', (e) => {
+  const el = e.target.closest('[data-thread-id]');
+  if (!el) return;
+  const thread = findThreadByIds(el.dataset.envId, el.dataset.threadId);
+  if (!thread) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!filterPop.hidden) setPopOpen(false);
+  if (!pendingPop.hidden) setPendingPopOpen(false);
+  openCtxMenu(e.clientX, e.clientY, thread);
+});
+
+stage.addEventListener('scroll', () => {
+  if (!ctxMenu.hidden) closeCtxMenu();
+}, true);
 
 searchInput.addEventListener('input', (e) => {
   state.search = e.target.value.trim();
@@ -353,10 +714,23 @@ searchInput.addEventListener('input', (e) => {
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !modalBackdrop.hidden) {
+    closeModal();
+    return;
+  }
+  if (e.key === 'Escape' && !ctxMenu.hidden) {
+    closeCtxMenu();
+    return;
+  }
+  if (e.key === 'Escape' && !pendingPop.hidden) {
+    setPendingPopOpen(false);
+    return;
+  }
   if (e.key === 'Escape' && !filterPop.hidden) {
     setPopOpen(false);
     return;
   }
+  if (!modalBackdrop.hidden) return;
   if (e.key === '/' && document.activeElement !== searchInput && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     searchInput.focus();
@@ -448,12 +822,24 @@ webmcp.registerTool({
   },
 });
 
+webmcp.registerTool({
+  name: 'consume_pending_actions',
+  description: 'Pop all user-queued thread actions (settle, archive, pin, snooze, rename, interrupt, send) for T3 Code execution.',
+  execute: async () => {
+    const res = await fetch('/api/actions/clear', { method: 'POST' });
+    return await res.json();
+  },
+});
+
 async function boot() {
   const res = await fetch('/api/state');
   const data = await res.json();
   state.snapshot = data.snapshot;
   state.environmentAliases = data.config?.environmentAliases || {};
+  state.hasControlThread = Boolean(data.config?.hasControlThread);
+  state.pendingActions = data.pendingActions || [];
   populateMachinePills();
+  renderPendingActions();
   updateSummary();
   await mountView(state.viewId);
 
@@ -465,8 +851,17 @@ async function boot() {
   ev.addEventListener('snapshot', (e) => {
     const next = JSON.parse(e.data);
     state.snapshot = next.snapshot;
+    if (Array.isArray(next.pendingActions)) {
+      state.pendingActions = next.pendingActions;
+      renderPendingActions();
+    }
     populateMachinePills();
     notifyView();
+  });
+  ev.addEventListener('actions', (e) => {
+    const next = JSON.parse(e.data);
+    state.pendingActions = next.actions || [];
+    renderPendingActions();
   });
   ev.onerror = () => {
     sseDot.classList.remove('ok');

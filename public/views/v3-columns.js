@@ -736,6 +736,8 @@ export default {
         .filter(Boolean)
         .join(' ');
       row.dataset.threadKey = thread.key;
+      row.dataset.threadId = thread.threadId;
+      row.dataset.envId = thread.env.environmentId;
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', String(isSelected));
       row.tabIndex = -1;

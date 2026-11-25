@@ -80,6 +80,24 @@
           </div>
         </div>
 
+        <div class="filter-anchor" id="pending-anchor" hidden>
+          <button class="pending-btn" id="pending-btn" aria-expanded="false" aria-controls="pending-pop">
+            <span class="pending-dot"></span>
+            <span id="pending-label">0 pending</span>
+          </button>
+          <div class="filter-pop pending-pop" id="pending-pop" hidden>
+            <div class="fp-head">
+              <span class="fp-title">Queued T3 Actions</span>
+              <span class="fp-meta" id="pending-hint">Ask T3 agent to sync</span>
+            </div>
+            <div class="pending-list" id="pending-list"></div>
+            <div class="fp-foot">
+              <button class="fp-action" id="pending-copy">Copy for T3</button>
+              <button class="fp-reset" id="pending-clear">Clear</button>
+            </div>
+          </div>
+        </div>
+
         <input
           id="global-search"
           class="search-box"
@@ -92,6 +110,12 @@
     </header>
 
     <main class="stage" id="view-stage"></main>
+    <div class="ctx-menu" id="ctx-menu" role="menu" hidden></div>
+
+    <div class="modal-backdrop" id="modal-backdrop" hidden>
+      <div class="modal-card" id="modal-card" role="dialog" aria-modal="true"></div>
+    </div>
+
     <div class="toast" id="toast" aria-live="polite"></div>
   </div>
 

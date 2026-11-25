@@ -541,13 +541,19 @@ export default {
     controls.innerHTML = `
       <button type="button" class="v2-ctrl-btn" data-act="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
       <span class="v2-ctrl-sep"></span>
-      <button type="button" class="v2-ctrl-btn" data-act="fit" title="Fit tree to view" aria-label="Fit to view">Fit</button>
+      <button type="button" class="v2-ctrl-btn" data-act="fit" title="Fit all (0 / Esc)" aria-label="Fit to view">Fit</button>
       <span class="v2-ctrl-sep"></span>
       <button type="button" class="v2-ctrl-btn" data-act="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
     `;
 
+    // Minimal floating bottom-left focus breadcrumb (hidden when viewing all)
+    const crumbBar = document.createElement('div');
+    crumbBar.className = 'v2-crumb';
+    crumbBar.hidden = true;
+
     root.appendChild(world);
     root.appendChild(emptyEl);
+    root.appendChild(crumbBar);
     root.appendChild(controls);
     container.appendChild(root);
 
@@ -556,10 +562,19 @@ export default {
     const cam = { tx: 40, ty: 40, scale: 1 };
     let currentData = getData();
     let currentLayout = null;
-    let lastFilter = currentData?.filter;
-    let lastSearch = currentData?.search;
+    let lastFilterSig = filterSignature(currentData);
+    let focusedNodeKey = null;
     let hasFittedOnce = false;
     let animTimer = null;
+
+    function filterSignature(d) {
+      return JSON.stringify({
+        filter: d?.filter || '',
+        scope: d?.scope || '',
+        filters: d?.filters || null,
+        search: d?.search || '',
+      });
+    }
 
     // Indexed DOM references for fast hover highlighting
     let nodeElMap = new Map();
@@ -570,7 +585,7 @@ export default {
       if (animate) {
         world.classList.add('v2-animating');
         clearTimeout(animTimer);
-        animTimer = setTimeout(() => world.classList.remove('v2-animating'), 260);
+        animTimer = setTimeout(() => world.classList.remove('v2-animating'), 340);
       } else {
         world.classList.remove('v2-animating');
       }
@@ -581,18 +596,16 @@ export default {
       root.style.backgroundPosition = `${cam.tx % dotSize}px ${cam.ty % dotSize}px`;
     }
 
-    function fitToView(animate = true) {
-      if (!currentLayout || !currentLayout.visibleNodes.length) return;
+    function fitToBounds(bounds, { animate = true, maxScale = 1.08, padX = FIT_PAD, padY = FIT_PAD } = {}) {
       const rect = root.getBoundingClientRect();
       if (rect.width < 10 || rect.height < 10) return;
 
-      const { bounds } = currentLayout;
-      const availW = Math.max(80, rect.width - FIT_PAD * 2);
-      const availH = Math.max(80, rect.height - FIT_PAD * 2);
+      const availW = Math.max(80, rect.width - padX * 2);
+      const availH = Math.max(80, rect.height - padY * 2);
       const contentW = Math.max(1, bounds.width);
       const contentH = Math.max(1, bounds.height);
 
-      const scale = Math.max(MIN_SCALE, Math.min(1.06, availW / contentW, availH / contentH));
+      const scale = Math.max(MIN_SCALE, Math.min(maxScale, availW / contentW, availH / contentH));
       const tx = (rect.width - contentW * scale) / 2 - bounds.minX * scale;
       const ty = (rect.height - contentH * scale) / 2 - bounds.minY * scale;
 
@@ -601,6 +614,135 @@ export default {
       cam.ty = ty;
       hasFittedOnce = true;
       applyTransform(animate);
+    }
+
+    function computeSubtreeBounds(node) {
+      let minX = node.x;
+      let minY = node.y;
+      let maxX = node.x + node.w;
+      let maxY = node.y + node.h;
+
+      const visit = (n) => {
+        if (n.x < minX) minX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.x + n.w > maxX) maxX = n.x + n.w;
+        if (n.y + n.h > maxY) maxY = n.y + n.h;
+        for (const ch of n.visibleChildren || []) visit(ch);
+      };
+      visit(node);
+
+      // For a leaf subagent, include its immediate parent so you keep spatial context
+      if (node.kind === 'thread' && (!node.visibleChildren || node.visibleChildren.length === 0) && node.parent?.kind === 'thread') {
+        const p = node.parent;
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x + p.w > maxX) maxX = p.x + p.w;
+        if (p.y + p.h > maxY) maxY = p.y + p.h;
+      }
+
+      return {
+        minX,
+        minY,
+        maxX,
+        maxY,
+        width: Math.max(1, maxX - minX),
+        height: Math.max(1, maxY - minY),
+      };
+    }
+
+    function nodeLabel(node) {
+      if (node.kind === 'env') return node.env.displayName || node.env.label || 'Environment';
+      if (node.kind === 'project') return node.project.title || 'Project';
+      return cleanTitle(node.thread?.title || 'Thread');
+    }
+
+    function updateFocusVisuals() {
+      for (const [key, el] of nodeElMap.entries()) {
+        el.classList.toggle('v2-node--focused', key === focusedNodeKey);
+      }
+
+      if (!focusedNodeKey || !currentLayout) {
+        crumbBar.hidden = true;
+        crumbBar.innerHTML = '';
+        return;
+      }
+
+      const target = currentLayout.visibleNodes.find((n) => n.key === focusedNodeKey);
+      if (!target) {
+        focusedNodeKey = null;
+        crumbBar.hidden = true;
+        crumbBar.innerHTML = '';
+        return;
+      }
+
+      const chain = [];
+      let cur = target;
+      while (cur) {
+        chain.unshift(cur);
+        cur = cur.parent;
+      }
+
+      crumbBar.innerHTML = '';
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'v2-crumb-btn';
+      allBtn.textContent = 'All';
+      allBtn.addEventListener('click', () => fitToView(true));
+      crumbBar.appendChild(allBtn);
+
+      for (let i = 0; i < chain.length; i++) {
+        const sep = document.createElement('span');
+        sep.className = 'v2-crumb-sep';
+        sep.textContent = '›';
+        crumbBar.appendChild(sep);
+
+        const n = chain[i];
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `v2-crumb-btn${i === chain.length - 1 ? ' is-active' : ''}`;
+        const lbl = nodeLabel(n);
+        btn.textContent = lbl.length > 26 ? `${lbl.slice(0, 25)}…` : lbl;
+        btn.title = lbl;
+        btn.addEventListener('click', () => fitToNode(n, true));
+        crumbBar.appendChild(btn);
+      }
+      crumbBar.hidden = false;
+    }
+
+    function fitToNode(node, animate = true) {
+      if (!node) return;
+      // If collapsed with children, auto-expand first so zoom-to-fit shows its whole branch
+      if (node.collapsed && node.children?.length > 0) {
+        collapseMap.set(node.key, false);
+        focusedNodeKey = node.key;
+        render(false);
+        const refreshed = currentLayout?.visibleNodes?.find((n) => n.key === node.key);
+        if (refreshed) {
+          requestAnimationFrame(() => {
+            const bounds = computeSubtreeBounds(refreshed);
+            const maxScale = refreshed.kind === 'thread' && !refreshed.visibleChildren?.length ? 1.18 : 1.12;
+            fitToBounds(bounds, { animate, maxScale, padX: 56, padY: 64 });
+            updateFocusVisuals();
+          });
+        }
+        return;
+      }
+
+      focusedNodeKey = node.key;
+      const bounds = computeSubtreeBounds(node);
+      const maxScale = node.kind === 'thread' && !node.visibleChildren?.length ? 1.18 : 1.12;
+      fitToBounds(bounds, { animate, maxScale, padX: 56, padY: 64 });
+      updateFocusVisuals();
+    }
+
+    function fitToView(animate = true) {
+      focusedNodeKey = null;
+      if (!currentLayout || !currentLayout.visibleNodes.length) {
+        updateFocusVisuals();
+        return;
+      }
+      fitToBounds(currentLayout.bounds, { animate, maxScale: 1.06, padX: FIT_PAD, padY: FIT_PAD });
+      updateFocusVisuals();
     }
 
     function zoomAround(clientX, clientY, factor, animate = false) {
@@ -671,10 +813,35 @@ export default {
       }
     }
 
-    function toggleCollapse(node) {
+    function toggleCollapse(node, { fitOnExpand = false } = {}) {
       const next = !node.collapsed;
       collapseMap.set(node.key, next);
       render(false);
+      if (!next && fitOnExpand) {
+        const refreshed = currentLayout?.visibleNodes?.find((n) => n.key === node.key);
+        if (refreshed) {
+          requestAnimationFrame(() => fitToNode(refreshed, true));
+        }
+      }
+    }
+
+    function makeZoomBtn(node, labelText) {
+      const zbtn = document.createElement('button');
+      zbtn.type = 'button';
+      zbtn.className = 'v2-zoom-btn';
+      zbtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="4.5"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/></svg>`;
+      zbtn.title = `Zoom to fit ${labelText}`;
+      zbtn.setAttribute('aria-label', `Zoom to fit ${labelText}`);
+      zbtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (focusedNodeKey === node.key) {
+          if (node.parent) fitToNode(node.parent, true);
+          else fitToView(true);
+        } else {
+          fitToNode(node, true);
+        }
+      });
+      return zbtn;
     }
 
     function render(shouldAutoFit = false) {
@@ -849,7 +1016,7 @@ export default {
             <span class="v2-env-name"></span>
             <span class="v2-env-role">${isRemote ? 'remote' : 'local'}</span>
           `;
-          top.querySelector('.v2-env-name').textContent = node.env.label || node.env.environmentId;
+          top.querySelector('.v2-env-name').textContent = node.env.displayName || node.env.label || node.env.environmentId;
 
           const sub = document.createElement('div');
           sub.className = 'v2-env-sub';
@@ -863,7 +1030,7 @@ export default {
           countSpan.textContent = `${node.stats.total}`;
           sub.append(statusDot, machineSpan, countSpan);
 
-          el.append(top, sub);
+          el.append(top, sub, makeZoomBtn(node, nodeLabel(node)));
 
           if (node.children.length > 0) {
             const pill = document.createElement('button');
@@ -873,18 +1040,22 @@ export default {
             pill.title = node.collapsed ? 'Expand environment' : 'Collapse environment';
             pill.addEventListener('click', (ev) => {
               ev.stopPropagation();
-              toggleCollapse(node);
+              toggleCollapse(node, { fitOnExpand: true });
             });
             el.appendChild(pill);
           }
 
           el.addEventListener('click', () => {
             if (dragMoved) return;
-            toggleCollapse(node);
+            if (focusedNodeKey === node.key) {
+              fitToView(true);
+            } else {
+              fitToNode(node, true);
+            }
           });
         } else if (node.kind === 'project') {
           el.className = `v2-node v2-node--project${node.collapsed ? ' v2-node--collapsed' : ''}`;
-          el.title = node.project.workspaceRoot || node.project.title;
+          el.title = `${node.project.workspaceRoot || node.project.title}\nClick to zoom to project`;
 
           const top = document.createElement('div');
           top.className = 'v2-proj-top';
@@ -904,7 +1075,7 @@ export default {
             meta.appendChild(liveSpan);
           }
 
-          el.append(top, meta);
+          el.append(top, meta, makeZoomBtn(node, node.project.title));
 
           if (node.children.length > 0) {
             const pill = document.createElement('button');
@@ -916,14 +1087,19 @@ export default {
               : 'Collapse project';
             pill.addEventListener('click', (ev) => {
               ev.stopPropagation();
-              toggleCollapse(node);
+              toggleCollapse(node, { fitOnExpand: true });
             });
             el.appendChild(pill);
           }
 
           el.addEventListener('click', () => {
             if (dragMoved) return;
-            toggleCollapse(node);
+            if (focusedNodeKey === node.key) {
+              if (node.parent) fitToNode(node.parent, true);
+              else fitToView(true);
+            } else {
+              fitToNode(node, true);
+            }
           });
         } else if (node.kind === 'thread') {
           const t = node.thread;
@@ -935,6 +1111,8 @@ export default {
           if (node.isCurrent) classes.push('v2-node--current');
           if (crossParticipantKeys.has(node.key)) classes.push('v2-node--delegated-linked');
           el.className = classes.join(' ');
+          el.dataset.threadId = t.threadId;
+          el.dataset.envId = node.env.environmentId;
 
           const displayTitle = cleanTitle(t.title);
           el.title = `${displayTitle}\n${node.env.label} · ${t.status || 'idle'}${t.model ? ` · ${t.model}` : ''}\nClick to open in T3 Code Desktop`;
@@ -1004,7 +1182,7 @@ export default {
             foot.appendChild(timeEl);
           }
 
-          el.append(head, foot);
+          el.append(head, foot, makeZoomBtn(node, node.children.length > 0 ? 'thread & subagents' : 'thread'));
 
           if (node.children.length > 0) {
             const pill = document.createElement('button');
@@ -1016,13 +1194,17 @@ export default {
               : 'Collapse subagents';
             pill.addEventListener('click', (ev) => {
               ev.stopPropagation();
-              toggleCollapse(node);
+              toggleCollapse(node, { fitOnExpand: true });
             });
             el.appendChild(pill);
           }
 
-          el.addEventListener('click', () => {
+          el.addEventListener('click', (ev) => {
             if (dragMoved) return;
+            if (ev.shiftKey || ev.altKey) {
+              fitToNode(node, true);
+              return;
+            }
             el.classList.add('v2-node--clicked');
             setTimeout(() => el.classList.remove('v2-node--clicked'), 420);
             Promise.resolve(focusThread(node.env.environmentId, t.threadId, displayTitle)).catch(() => {});
@@ -1046,6 +1228,7 @@ export default {
         requestAnimationFrame(() => fitToView(hasFittedOnce));
       } else {
         applyTransform(false);
+        updateFocusVisuals();
       }
     }
 
@@ -1060,7 +1243,12 @@ export default {
 
     const onPointerDown = (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest('.v2-controls') || e.target.closest('.v2-toggle-pill')) return;
+      if (
+        e.target.closest('.v2-controls') ||
+        e.target.closest('.v2-crumb') ||
+        e.target.closest('.v2-toggle-pill') ||
+        e.target.closest('.v2-zoom-btn')
+      ) return;
       isDragging = true;
       dragMoved = false;
       activePointerId = e.pointerId;
@@ -1110,8 +1298,20 @@ export default {
     };
 
     const onDblClick = (e) => {
-      if (e.target.closest('.v2-node') || e.target.closest('.v2-controls')) return;
+      if (e.target.closest('.v2-node') || e.target.closest('.v2-controls') || e.target.closest('.v2-crumb')) return;
       fitToView(true);
+    };
+
+    const onKeyDown = (e) => {
+      if (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '0') {
+        fitToView(true);
+      } else if (e.key === 'Escape' && focusedNodeKey) {
+        const cur = currentLayout?.visibleNodes?.find((n) => n.key === focusedNodeKey);
+        if (cur?.parent) fitToNode(cur.parent, true);
+        else fitToView(true);
+      }
     };
 
     const onControlClick = (e) => {
@@ -1130,6 +1330,7 @@ export default {
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', endDrag);
     window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('keydown', onKeyDown);
     root.addEventListener('wheel', onWheel, { passive: false });
     root.addEventListener('dblclick', onDblClick);
     controls.addEventListener('click', onControlClick);
@@ -1149,12 +1350,19 @@ export default {
 
     return {
       update(nextData) {
-        const filterChanged = nextData?.filter !== lastFilter;
-        const searchChanged = nextData?.search !== lastSearch;
+        const nextSig = filterSignature(nextData);
+        const filterOrSearchChanged = nextSig !== lastFilterSig;
         currentData = nextData;
-        lastFilter = nextData?.filter;
-        lastSearch = nextData?.search;
-        render(filterChanged || searchChanged || !hasFittedOnce);
+        lastFilterSig = nextSig;
+        if (filterOrSearchChanged) focusedNodeKey = null;
+        render(filterOrSearchChanged || !hasFittedOnce);
+      },
+
+      zoomToThread(envId, threadId) {
+        const target = currentLayout?.visibleNodes?.find(
+          (n) => n.kind === 'thread' && n.thread.threadId === threadId && (!envId || n.env.environmentId === envId)
+        );
+        if (target) fitToNode(target, true);
       },
 
       unmount() {
@@ -1163,6 +1371,7 @@ export default {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', endDrag);
         window.removeEventListener('pointercancel', endDrag);
+        window.removeEventListener('keydown', onKeyDown);
         root.removeEventListener('wheel', onWheel);
         root.removeEventListener('dblclick', onDblClick);
         controls.removeEventListener('click', onControlClick);
