@@ -505,7 +505,7 @@ export default {
   id: 'v1',
   label: 'Outline',
 
-  mount(container, { getData, focusThread }) {
+  mount(container, { getData, focusThread, threadActionsButton }) {
     const root = document.createElement('div');
     root.className = 'v1-outline';
     root.setAttribute('role', 'tree');
@@ -701,7 +701,7 @@ export default {
       jumpEl.appendChild(createJumpIcon());
       meta.appendChild(jumpEl);
 
-      row.appendChild(meta);
+      row.append(meta, threadActionsButton(node.cleanTitle));
 
       row.addEventListener('click', () => {
         kbdKey = node.key;
@@ -982,6 +982,7 @@ export default {
     }
 
     function onKeyDown(e) {
+      if (e.key === 'Enter' && e.target.closest?.('button')) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;

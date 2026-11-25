@@ -349,12 +349,13 @@ export default {
   id: 'v3',
   label: 'Columns',
 
-  mount(container, { getData, focusThread }) {
+  mount(container, { getData, focusThread, threadActionsButton }) {
     const root = document.createElement('div');
     root.className = 'v3-columns';
     root.setAttribute('role', 'region');
     root.setAttribute('aria-label', 'T3 Code Session Columns');
 
+    const compact = matchMedia('(max-width: 768px)');
     const panesEl = document.createElement('div');
     panesEl.className = 'v3-panes';
 
@@ -421,7 +422,7 @@ export default {
       // On very first mount with data, auto-select a branch with children so Miller Columns shines immediately
       if (!ui.initialized && model.snapshot) {
         ui.initialized = true;
-        if (roots.length > 0) {
+        if (!compact.matches && roots.length > 0) {
           const withChildren =
             roots.find((r) => r.threadId === model.currentThreadId && model.getVisibleChildren(r).length > 0) ||
             roots.find((r) => model.getVisibleChildren(r).length > 0) ||
@@ -655,8 +656,8 @@ export default {
       btn.addEventListener('click', () => {
         ui.selectedScope = item.scopeId;
         ui.selectedPath = [];
-        ui.focusedCol = 0;
-        render({ scrollToEnd: false });
+        ui.focusedCol = compact.matches ? 1 : 0;
+        render({ scrollToEnd: compact.matches });
       });
 
       btn.addEventListener('dblclick', () => {
@@ -682,6 +683,12 @@ export default {
       head.innerHTML = `<span class="v3-col-title"></span><span class="v3-col-meta"></span>`;
       head.querySelector('.v3-col-title').textContent = col.title;
       head.querySelector('.v3-col-meta').textContent = col.meta;
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.className = 'v3-pane-back';
+      back.textContent = '‹ Back';
+      back.addEventListener('click', () => revealPane(col.index - 1));
+      head.prepend(back);
       colEl.appendChild(head);
 
       const body = document.createElement('div');
@@ -762,8 +769,8 @@ export default {
       openBtn.type = 'button';
       openBtn.className = 'v3-open-btn';
       openBtn.textContent = '↗';
-      openBtn.title = 'Open in T3 Code Desktop';
-      openBtn.setAttribute('aria-label', `Open ${thread.cleanTitle} in T3 Code Desktop`);
+      openBtn.title = 'Open thread';
+      openBtn.setAttribute('aria-label', `Open ${thread.cleanTitle}`);
       openBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.selectedPath = [...ui.selectedPath.slice(0, depth), thread.key];
@@ -771,7 +778,7 @@ export default {
         render({ scrollToEnd: false });
         triggerFocusThread(thread);
       });
-      actions.appendChild(openBtn);
+      actions.append(openBtn, threadActionsButton(thread.cleanTitle));
 
       if (hasChildren) {
         const hasLiveChild = children.some((c) => c.status === 'running' || c.status === 'waiting');
@@ -943,7 +950,10 @@ export default {
         btn.className = `v3-crumb-btn${idx === segments.length - 1 ? ' is-last' : ''}`;
         btn.textContent = seg.label;
         btn.title = seg.title || seg.label;
-        btn.addEventListener('click', seg.onClick);
+        btn.addEventListener('click', () => {
+          seg.onClick();
+          if (compact.matches) revealPane(ui.focusedCol);
+        });
         crumbsWrap.appendChild(btn);
       });
 
@@ -953,6 +963,15 @@ export default {
 
       breadcrumbEl.appendChild(crumbsWrap);
       breadcrumbEl.appendChild(hint);
+    }
+
+    function revealPane(index) {
+      const pane = panesEl.children[index];
+      if (!pane) return;
+      ui.focusedCol = index;
+      for (const col of panesEl.children) col.classList.toggle('is-focused', col === pane);
+      pane.scrollIntoView({ block: 'nearest', inline: 'start',
+        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     }
 
     function captureScrollPositions() {
@@ -997,7 +1016,9 @@ export default {
         }
       });
 
-      if (scrollToEnd && cols.length > 2) {
+      if (scrollToEnd && compact.matches) {
+        revealPane(cols.length - 1);
+      } else if (scrollToEnd && cols.length > 2) {
         requestAnimationFrame(() => {
           panesEl.scrollTo({ left: panesEl.scrollWidth, behavior: 'smooth' });
         });
@@ -1021,6 +1042,7 @@ export default {
 
     // Smooth Keyboard Navigation (ArrowLeft/Right/Up/Down, Enter, Home/End)
     function onKeyDown(e) {
+      if (e.key === 'Enter' && e.target.closest?.('button')) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const activeTag = document.activeElement?.tagName;
       if (

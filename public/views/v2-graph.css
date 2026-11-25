@@ -807,3 +807,14 @@
   font-size: 13px;
   pointer-events: none;
 }
+
+@media (max-width: 768px), (any-pointer: coarse) {
+  .v2-graph .v2-controls { right: 6px; bottom: 6px; }
+  .v2-graph .v2-ctrl-btn { height: 44px; min-width: 44px; }
+  .v2-graph .v2-crumb { left: 6px; bottom: 6px; overflow-x: auto; }
+  .v2-graph .v2-crumb-btn { min-height: 36px; }
+  .v2-graph .v2-node--thread .v2-zoom-btn { display: none; }
+  .v2-graph .v2-node--thread { padding-right: 52px; }
+  .v2-graph .thread-actions { position: absolute; top: 0; right: 6px; }
+  .v2-graph .v2-toggle-pill { right: -22px; }
+}

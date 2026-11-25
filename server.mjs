@@ -17,6 +17,9 @@ const DEFAULT_CONFIG = {
   t3Bin: 't3',
   t3Origin: null,
   environmentAliases: {},
+  allowedOrigins: [],
+  allowedHosts: [],
+  allowedTailscaleUsers: [],
 };
 
 const OPTIMISTIC_TTL_MS = 4000;
@@ -68,6 +71,36 @@ function emptySnapshot() {
 
 function isLoopbackHost(host) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function firstHeaderToken(raw) {
+  return String(raw || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeOriginEntry(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHostEntry(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed || null;
+}
+
+function normalizeStringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()) : [];
 }
 
 function escapeHtml(value) {
@@ -194,8 +227,12 @@ export async function startServer(options = {}) {
     throw new Error(`host must be a loopback address (127.0.0.1, localhost or ::1), got "${HOST}"`);
   }
   let PORT = requestedPort;
+  let loopbackHosts = new Set();
   let allowedOrigins = new Set();
   let allowedHosts = new Set();
+  const allowedTailscaleUsers = new Set(
+    normalizeStringList(config.allowedTailscaleUsers).map((u) => u.trim().toLowerCase()),
+  );
 
   fs.mkdirSync(dataDir, { recursive: true });
 
@@ -527,11 +564,39 @@ export async function startServer(options = {}) {
   // --- HTTP ---------------------------------------------------------------
 
   // The server holds a T3 credential, so API calls are only served to this
-  // page: a foreign Origin (another site) or Host (DNS rebinding) is refused.
+  // page (and explicitly opted-in reverse-proxy origins/hosts): a foreign
+  // Origin, Host, X-Forwarded-Host, or cross-site fetch is refused.
+  function isProxiedRequest(req) {
+    if (
+      req.headers['x-forwarded-host'] ||
+      req.headers['x-forwarded-for'] ||
+      req.headers['tailscale-user-login']
+    ) {
+      return true;
+    }
+    const host = firstHeaderToken(req.headers.host);
+    return Boolean(host) && !loopbackHosts.has(host);
+  }
+
+  function isAllowedTailscaleUser(req) {
+    if (allowedTailscaleUsers.size === 0) return true;
+    if (!isProxiedRequest(req)) return true;
+    const login = firstHeaderToken(req.headers['tailscale-user-login']);
+    return Boolean(login) && allowedTailscaleUsers.has(login);
+  }
+
   function isTrustedRequest(req) {
+    if (firstHeaderToken(req.headers['sec-fetch-site']) === 'cross-site') return false;
     const origin = req.headers.origin;
-    if (origin && !allowedOrigins.has(origin)) return false;
-    if (!allowedHosts.has(String(req.headers.host || '').toLowerCase())) return false;
+    if (origin) {
+      const normalizedOrigin = normalizeOriginEntry(origin);
+      if (!normalizedOrigin || !allowedOrigins.has(normalizedOrigin)) return false;
+    }
+    const host = firstHeaderToken(req.headers.host);
+    if (!allowedHosts.has(host)) return false;
+    const forwardedHost = firstHeaderToken(req.headers['x-forwarded-host']);
+    if (forwardedHost && !allowedHosts.has(forwardedHost)) return false;
+    if (!isAllowedTailscaleUser(req)) return false;
     return true;
   }
 
@@ -551,6 +616,9 @@ export async function startServer(options = {}) {
       pathname = url.pathname;
       const isApi = pathname.startsWith('/api/') || pathname === '/oauth/callback';
 
+      if (!isAllowedTailscaleUser(req)) {
+        return sendJson(res, 403, { error: 'Forbidden user' });
+      }
       if (isApi && !isTrustedRequest(req)) {
         return sendJson(res, 403, { error: 'Forbidden origin' });
       }
@@ -742,12 +810,21 @@ export async function startServer(options = {}) {
     server.listen(requestedPort, HOST, resolve);
   });
   PORT = server.address().port;
+  loopbackHosts = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`, `[::1]:${PORT}`]);
   allowedOrigins = new Set([
     `http://localhost:${PORT}`,
     `http://127.0.0.1:${PORT}`,
     `http://[::1]:${PORT}`,
   ]);
-  allowedHosts = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`, `[::1]:${PORT}`]);
+  for (const entry of normalizeStringList(config.allowedOrigins)) {
+    const normalized = normalizeOriginEntry(entry);
+    if (normalized) allowedOrigins.add(normalized);
+  }
+  allowedHosts = new Set(loopbackHosts);
+  for (const entry of normalizeStringList(config.allowedHosts)) {
+    const normalized = normalizeHostEntry(entry);
+    if (normalized) allowedHosts.add(normalized);
+  }
   log.info(`T3 Session View running at http://${HOST}:${PORT}`);
 
   // `localhost` resolves to ::1 first in most browsers, so listen there too.

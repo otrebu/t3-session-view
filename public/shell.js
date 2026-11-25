@@ -27,6 +27,21 @@ function loadSavedFilters() {
   return { ...DEFAULT_FILTERS };
 }
 
+const LINK_MODES = new Set(['desktop', 'web', 'host']);
+
+function isLoopbackPage() {
+  return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(location.hostname);
+}
+
+function resolveInitialLinkMode() {
+  const saved = localStorage.getItem('t3-link-mode');
+  if (LINK_MODES.has(saved)) return saved;
+  const mobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (mobile) return 'web';
+  return isLoopbackPage() ? 'host' : 'desktop';
+}
+
 const state = {
   snapshot: null,
   environmentAliases: {},
@@ -34,6 +49,7 @@ const state = {
   sseOk: false,
   filter: localStorage.getItem('t3-scope') || 'active', // 'live' | 'active' | 'all'
   filters: loadSavedFilters(),
+  linkMode: resolveInitialLinkMode(),
   search: '',
   viewId: resolveInitialView(),
   activeInstance: null,
@@ -50,6 +66,7 @@ const liveMcpState = document.getElementById('live-mcp-state');
 const liveMcpBtn = document.getElementById('live-mcp-btn');
 const livePushState = document.getElementById('live-push-state');
 const livePushBtn = document.getElementById('live-push-btn');
+const liveLinkMode = document.getElementById('live-link-mode');
 const liveMeta = document.getElementById('live-meta');
 const liveSync = document.getElementById('live-sync');
 const toastEl = document.getElementById('toast');
@@ -63,6 +80,18 @@ const ctxMenu = document.getElementById('ctx-menu');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalCard = document.getElementById('modal-card');
 let toastTimer = null;
+
+// Mobile keyboards can shrink the visual viewport without resizing the layout viewport.
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  const sizeModal = () => {
+    modalBackdrop.style.setProperty('--visible-top', `${viewport.offsetTop}px`);
+    modalBackdrop.style.setProperty('--visible-height', `${viewport.height}px`);
+  };
+  viewport.addEventListener('resize', sizeModal);
+  viewport.addEventListener('scroll', sizeModal);
+  sizeModal();
+}
 
 function resolveInitialView() {
   const hash = (location.hash || '').replace('#', '').trim();
@@ -221,7 +250,39 @@ function getViewData() {
   };
 }
 
-async function focusThread(environmentId, threadId, title = '') {
+function threadDeepLink(environmentId, threadId) {
+  return `t3code://threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+}
+
+function threadWebUrl(environmentId, threadId) {
+  return `https://app.t3.codes/threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+}
+
+function triggerClientDeepLink(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function focusThread(environmentId, threadId, title = '', modeOverride = null) {
+  const mode = LINK_MODES.has(modeOverride) ? modeOverride : state.linkMode;
+  const label = title || threadId;
+  if (mode === 'desktop') {
+    const deepLink = threadDeepLink(environmentId, threadId);
+    triggerClientDeepLink(deepLink);
+    showToast(`Opening in T3 Code: ${label}`);
+    return { ok: true, mode, deepLink };
+  }
+  if (mode === 'web') {
+    const webUrl = threadWebUrl(environmentId, threadId);
+    window.open(webUrl, '_blank', 'noopener,noreferrer');
+    showToast(`Opened in Web: ${label}`);
+    return { ok: true, mode, webUrl };
+  }
   try {
     const res = await fetch('/api/focus-thread', {
       method: 'POST',
@@ -261,7 +322,7 @@ function populateMachinePills() {
 }
 
 function syncFilterPills() {
-  document.querySelectorAll('.fp-pills').forEach((group) => {
+  filterPop.querySelectorAll('[data-fgroup]').forEach((group) => {
     const key = group.dataset.fgroup;
     const val = state.filters[key];
     group.querySelectorAll('.fp-pill').forEach((btn) => {
@@ -318,10 +379,12 @@ async function mountView(viewId) {
 
   try {
     const mod = await import(`${VIEW_PATHS[viewId]}?t=${Date.now()}`);
+    if (state.viewId !== viewId || state.activeInstance) return;
     const view = mod.default;
     state.activeInstance = view.mount(stage, {
       getData: getViewData,
       focusThread,
+      threadActionsButton,
       showToast,
     });
   } catch (err) {
@@ -357,6 +420,7 @@ document.querySelectorAll('[data-filter]').forEach((btn) => {
 
 // Filter popover toggle + click-outside
 function setPopOpen(open) {
+  if (open) setLivePopOpen(false);
   filterPop.hidden = !open;
   filterBtn.setAttribute('aria-expanded', String(open));
 }
@@ -483,6 +547,24 @@ livePill.addEventListener('click', (e) => {
 
 livePop.addEventListener('click', (e) => e.stopPropagation());
 
+function syncLinkModePills() {
+  if (!liveLinkMode) return;
+  liveLinkMode.querySelectorAll('[data-link-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.linkMode === state.linkMode);
+  });
+}
+
+liveLinkMode?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-link-mode]');
+  if (!btn || !LINK_MODES.has(btn.dataset.linkMode)) return;
+  state.linkMode = btn.dataset.linkMode;
+  localStorage.setItem('t3-link-mode', state.linkMode);
+  syncLinkModePills();
+  const labels = { desktop: 'Desktop app (this device)', web: 'app.t3.codes (browser)', host: 'Host machine' };
+  showToast(`Open links: ${labels[state.linkMode]}`);
+});
+syncLinkModePills();
+
 liveMcpBtn.addEventListener('click', async () => {
   liveMcpBtn.disabled = true;
   try {
@@ -520,9 +602,13 @@ liveSync.addEventListener('click', async () => {
 });
 
 // Modal helpers (Quick Peek, Send Message, Rename)
-function closeModal() {
+let resolvePrompt = null;
+
+function closeModal(value = null) {
   modalBackdrop.hidden = true;
   modalCard.innerHTML = '';
+  resolvePrompt?.(value);
+  resolvePrompt = null;
 }
 
 modalBackdrop.addEventListener('click', (e) => {
@@ -531,6 +617,7 @@ modalBackdrop.addEventListener('click', (e) => {
 
 function openPromptModal({ title, placeholder, initialValue = '', multiline = false, submitLabel = 'Apply' }) {
   return new Promise((resolve) => {
+    resolvePrompt = resolve;
     modalCard.innerHTML = `
       <div class="modal-head">
         <span class="modal-title">${escHtml(title)}</span>
@@ -553,18 +640,14 @@ function openPromptModal({ title, placeholder, initialValue = '', multiline = fa
     input.focus();
     if (!multiline) input.select();
 
-    const finish = (val) => {
-      closeModal();
-      resolve(val);
-    };
-    modalCard.querySelector('.modal-close').addEventListener('click', () => finish(null));
-    modalCard.querySelector('#m-cancel').addEventListener('click', () => finish(null));
-    modalCard.querySelector('#m-ok').addEventListener('click', () => finish(input.value.trim() || null));
+    modalCard.querySelector('.modal-close').addEventListener('click', () => closeModal());
+    modalCard.querySelector('#m-cancel').addEventListener('click', () => closeModal());
+    modalCard.querySelector('#m-ok').addEventListener('click', () => closeModal(input.value.trim() || null));
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') finish(null);
+      if (e.key === 'Escape') closeModal();
       if (e.key === 'Enter' && (!multiline || e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        finish(input.value.trim() || null);
+        closeModal(input.value.trim() || null);
       }
     });
   });
@@ -581,7 +664,7 @@ async function openQuickPeek(thread) {
     </div>
   `;
   modalBackdrop.hidden = false;
-  modalCard.querySelector('.modal-close').addEventListener('click', closeModal);
+  modalCard.querySelector('.modal-close').addEventListener('click', () => closeModal());
   // The answer belongs to this modal only; if it was closed or replaced meanwhile, drop it.
   const bodyEl = modalCard.querySelector('.modal-body');
 
@@ -672,7 +755,8 @@ function openCtxMenu(x, y, thread) {
   ].filter(Boolean);
 
   const items = [
-    { id: 'open', label: 'Open in T3 Code', tag: '↗', live: true },
+    { id: 'open', label: 'Open thread', tag: '↗', live: true },
+    { id: 'open-web', label: 'Open in Web (app.t3.codes)', tag: '↗' },
     ...(state.viewId === 'v2' ? [{ id: 'zoom-fit', label: 'Zoom to fit branch', tag: '⌖', live: true }] : []),
     { id: 'peek', label: 'Quick Peek', tag: modeTag, live: true },
     { id: 'send', label: 'Send message…', tag: modeTag, live: true },
@@ -714,11 +798,12 @@ function openCtxMenu(x, y, thread) {
   `;
 
   ctxMenu.hidden = false;
+  ctxMenu.scrollTop = 0;
   const rect = ctxMenu.getBoundingClientRect();
   const left = Math.min(x, window.innerWidth - rect.width - 8);
   const top = Math.min(y, window.innerHeight - rect.height - 8);
-  ctxMenu.style.left = `${Math.max(8, left)}px`;
-  ctxMenu.style.top = `${Math.max(8, top)}px`;
+  ctxMenu.style.setProperty('--menu-x', `${Math.max(8, left)}px`);
+  ctxMenu.style.setProperty('--menu-y', `${Math.max(8, top)}px`);
 
   ctxMenu.onclick = async (ev) => {
     ev.stopPropagation();
@@ -729,6 +814,8 @@ function openCtxMenu(x, y, thread) {
 
     if (cmd === 'open') {
       focusThread(thread._env.environmentId, thread.threadId, thread.title);
+    } else if (cmd === 'open-web') {
+      focusThread(thread._env.environmentId, thread.threadId, thread.title, 'web');
     } else if (cmd === 'zoom-fit') {
       state.activeInstance?.zoomToThread?.(thread._env.environmentId, thread.threadId);
     } else if (cmd === 'peek') {
@@ -772,7 +859,22 @@ function openCtxMenu(x, y, thread) {
   };
 }
 
-stage.addEventListener('contextmenu', (e) => {
+function threadActionsButton(title) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'thread-actions';
+  button.textContent = '⋯';
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-label', `Actions for ${title}`);
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const rect = button.getBoundingClientRect();
+    showThreadMenu(event, rect.left, rect.bottom);
+  });
+  return button;
+}
+
+function showThreadMenu(e, x, y) {
   const el = e.target.closest('[data-thread-id]');
   if (!el) return;
   const thread = findThreadByIds(el.dataset.envId, el.dataset.threadId);
@@ -781,8 +883,9 @@ stage.addEventListener('contextmenu', (e) => {
   e.stopPropagation();
   if (!filterPop.hidden) setPopOpen(false);
   if (!livePop.hidden) setLivePopOpen(false);
-  openCtxMenu(e.clientX, e.clientY, thread);
-});
+  openCtxMenu(x, y, thread);
+}
+stage.addEventListener('contextmenu', (e) => showThreadMenu(e, e.clientX, e.clientY));
 
 stage.addEventListener('scroll', () => {
   if (!ctxMenu.hidden) closeCtxMenu();

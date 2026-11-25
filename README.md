@@ -3,10 +3,13 @@
 A lightweight, zero-dependency local web app for watching and steering **T3 Code** sessions across your local machine and linked remote machines. It talks to T3 Code directly, with no agent or LLM in the loop, and has **WebMCP** built in.
 
 ## Features
+
+<!-- Session views, thread controls and link modes in public/shell.js and public/views/ -->
+
 - **3 switchable tree views** (`1` Outline · `2` Spatial Graph · `3` Finder Miller Columns)
 - **Live data, LLM-free**: an MCP client polls T3 Code for every machine, and an optional push feed makes the local machine instant
-- **Right-click controls that act immediately**: settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and Quick Peek at the latest messages, on local and remote threads alike
-- **Zero-modal jump into T3 Code Desktop** via `t3code://threads/<environmentId>/<threadId>`
+- **Thread actions** (right-click or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
+- **Open links** in the connection menu selects Desktop, Web, or Host. Phones default to Web.
 - **Fast filtering** (`Live` / `Active` / `All`, a compact `Filters` popover (`f`) for Subagents, Machine, Status and Recency, and `/` search)
 - **WebMCP tool registry** (`navigator.modelContext` when available + `window.__webmcp` bridge)
 

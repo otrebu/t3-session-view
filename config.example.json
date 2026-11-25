@@ -4,6 +4,9 @@
   "t3BundleId": "com.t3tools.t3code",
   "t3Bin": "t3",
   "t3Origin": null,
+  "allowedOrigins": [],
+  "allowedHosts": [],
+  "allowedTailscaleUsers": [],
   "environmentAliases": {
     "local-environment-id": "Local",
     "remote-environment-id": "Remote"

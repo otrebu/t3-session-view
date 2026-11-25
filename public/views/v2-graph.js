@@ -515,7 +515,7 @@ export default {
   id: 'v2',
   label: 'Graph',
 
-  mount(container, { getData, focusThread }) {
+  mount(container, { getData, focusThread, threadActionsButton }) {
     const root = document.createElement('div');
     root.className = 'v2-graph';
 
@@ -562,6 +562,7 @@ export default {
     const cam = { tx: 40, ty: 40, scale: 1 };
     let currentData = getData();
     let currentLayout = null;
+    let minimumZoom = MIN_SCALE;
     let lastFilterSig = filterSignature(currentData);
     let focusedNodeKey = null;
     let hasFittedOnce = false;
@@ -583,7 +584,7 @@ export default {
     }
 
     function activatePeek(el) {
-      if (!el || isDragging || !el.isConnected) return;
+      if (!el || pointers.size || !el.isConnected) return;
       clearPeek();
 
       // Scale card up to comfortable ~1.06x screen legibility when zoomed out,
@@ -649,12 +650,16 @@ export default {
       const rect = root.getBoundingClientRect();
       if (rect.width < 10 || rect.height < 10) return;
 
-      const availW = Math.max(80, rect.width - padX * 2);
+      const compact = rect.width <= 768;
+      const availW = Math.max(80, rect.width - (compact ? Math.min(padX, 16) : padX) * 2);
       const availH = Math.max(80, rect.height - padY * 2);
       const contentW = Math.max(1, bounds.width);
       const contentH = Math.max(1, bounds.height);
 
-      const scale = Math.max(MIN_SCALE, Math.min(maxScale, availW / contentW, availH / contentH));
+      if (bounds === currentLayout?.bounds) {
+        minimumZoom = compact ? Math.min(MIN_SCALE, availW / contentW, availH / contentH) : MIN_SCALE;
+      }
+      const scale = Math.max(minimumZoom, Math.min(maxScale, availW / contentW, availH / contentH));
       const tx = (rect.width - contentW * scale) / 2 - bounds.minX * scale;
       const ty = (rect.height - contentH * scale) / 2 - bounds.minY * scale;
 
@@ -798,7 +803,7 @@ export default {
       const rect = root.getBoundingClientRect();
       const px = clientX - rect.left;
       const py = clientY - rect.top;
-      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, cam.scale * factor));
+      const nextScale = Math.max(minimumZoom, Math.min(MAX_SCALE, cam.scale * factor));
       if (nextScale === cam.scale) return;
 
       const ratio = nextScale / cam.scale;
@@ -1165,7 +1170,7 @@ export default {
           el.dataset.envId = node.env.environmentId;
 
           const displayTitle = cleanTitle(t.title);
-          el.title = `${displayTitle}\n${node.env.label} · ${t.status || 'idle'}${t.model ? ` · ${t.model}` : ''}\nClick to open in T3 Code Desktop`;
+          el.title = `${displayTitle}\n${node.env.label} · ${t.status || 'idle'}${t.model ? ` · ${t.model}` : ''}\nOpen thread`;
 
           const head = document.createElement('div');
           head.className = 'v2-thread-head';
@@ -1174,7 +1179,7 @@ export default {
           const titleEl = document.createElement('div');
           titleEl.className = 'v2-thread-title';
           titleEl.textContent = displayTitle;
-          head.append(dot, titleEl);
+          head.append(dot, titleEl, threadActionsButton(displayTitle));
 
           const foot = document.createElement('div');
           foot.className = 'v2-thread-foot';
@@ -1261,8 +1266,8 @@ export default {
           });
         }
 
-        el.addEventListener('pointerenter', () => {
-          if (!isDragging) {
+        el.addEventListener('pointerenter', (e) => {
+          if (e.pointerType === 'mouse' && !pointers.size) {
             applyHover(node);
             schedulePeek(el);
           }
@@ -1287,61 +1292,58 @@ export default {
     }
 
     // Pan & Zoom Interaction
-    let isDragging = false;
+    const pointers = new Map();
     let dragMoved = false;
-    let activePointerId = null;
-    let startX = 0;
-    let startY = 0;
-    let startTx = 0;
-    let startTy = 0;
 
     const onPointerDown = (e) => {
-      if (e.button !== 0) return;
-      if (
-        e.target.closest('.v2-controls') ||
-        e.target.closest('.v2-crumb') ||
-        e.target.closest('.v2-toggle-pill') ||
-        e.target.closest('.v2-zoom-btn')
-      ) return;
-      isDragging = true;
-      dragMoved = false;
-      activePointerId = e.pointerId;
-      startX = e.clientX;
-      startY = e.clientY;
-      startTx = cam.tx;
-      startTy = cam.ty;
+      if (e.button !== 0 || e.target.closest('.v2-controls, .v2-crumb')) return;
+      if (!pointers.size) dragMoved = false;
+      if (e.pointerType === 'mouse' && e.target.closest('button')) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size > 1) dragMoved = true;
       world.classList.remove('v2-animating');
     };
 
     const onPointerMove = (e) => {
-      if (!isDragging || e.pointerId !== activePointerId) return;
-      const dx = e.clientX - startX;
-      const dy = e.clientY - startY;
-      if (!dragMoved && Math.hypot(dx, dy) > 4) {
-        dragMoved = true;
+      const prev = pointers.get(e.pointerId);
+      if (!prev) return;
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
+      if (!dragMoved && Math.hypot(dx, dy) <= 4) return;
+      if (!root.classList.contains('v2-dragging')) {
         root.classList.add('v2-dragging');
         clearPeek();
         clearHover();
       }
-      if (dragMoved) {
-        cam.tx = startTx + dx;
-        cam.ty = startTy + dy;
-        applyTransform(false);
+      dragMoved = true;
+      if (pointers.size === 2) {
+        const other = [...pointers.values()].find(point => point !== prev);
+        const distance = Math.hypot(prev.x - other.x, prev.y - other.y);
+        const nextDistance = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+        if (distance > 0 && nextDistance > 0) {
+          zoomAround((prev.x + other.x) / 2, (prev.y + other.y) / 2, nextDistance / distance);
+        }
+        cam.tx += dx / 2;
+        cam.ty += dy / 2;
+      } else if (pointers.size === 1) {
+        cam.tx += dx;
+        cam.ty += dy;
       }
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      applyTransform(false);
     };
 
     const endDrag = (e) => {
-      if (!isDragging || (activePointerId !== null && e.pointerId !== activePointerId)) return;
-      isDragging = false;
-      activePointerId = null;
-      root.classList.remove('v2-dragging');
-      // Keep dragMoved truthy through the synchronous click event that follows pointerup
-      if (dragMoved) {
-        setTimeout(() => {
-          dragMoved = false;
-        }, 0);
-      }
+      if (pointers.delete(e.pointerId) && !pointers.size) root.classList.remove('v2-dragging');
     };
+
+    // A pinch or pan can finish over a card or its controls and synthesize a click.
+    root.addEventListener('click', (e) => {
+      if (dragMoved && e.detail && !e.target.closest('.v2-controls, .v2-crumb')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
 
     const onWheel = (e) => {
       e.preventDefault();

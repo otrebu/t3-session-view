@@ -622,3 +622,32 @@
     animation: none;
   }
 }
+
+@media (max-width: 768px) {
+  .v1-outline { --v1-indent: 12px; --v1-proj-h: 44px; }
+  .v1-outline__canvas { padding: 8px 6px 32px; }
+  .v1-outline__env-head { height: 44px; }
+  .v1-outline__env-label, .v1-outline__proj-name { overflow: hidden; text-overflow: ellipsis; }
+  .v1-outline__row--thread, .v1-outline__row--pending {
+    height: auto;
+    min-height: 48px;
+    padding-right: 0;
+  }
+  .v1-outline__guides { padding-left: 0; }
+  .v1-outline__guide-cell:nth-last-child(n+5) { display: none; }
+  .v1-outline__guide-cell { height: auto; align-self: stretch; }
+  .v1-outline__node-slot { width: 32px; height: auto; align-self: stretch; }
+  .v1-outline__chev { width: 32px; height: 44px; }
+  .v1-outline__main { flex-wrap: wrap; gap: 2px 6px; padding: 6px 0; }
+  .v1-outline__title {
+    width: 100%;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .v1-outline__from-tag, .v1-outline__remote-tag { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .v1-outline__meta { margin-left: 4px; }
+  .v1-outline__row--thread .v1-outline__model, .v1-outline__jump { display: none; }
+}

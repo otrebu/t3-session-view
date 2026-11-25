@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>T3 Sessions</title>
   <link rel="stylesheet" href="/shell.css" />
   <link rel="stylesheet" href="/views/v1-outline.css" />
@@ -33,6 +33,14 @@
                 <span class="fp-meta" id="live-push-state">—</span>
               </div>
               <button class="fp-action" id="live-push-btn">Enable Instant Push</button>
+            </div>
+            <div class="fp-row">
+              <span class="fp-label">Open links</span>
+              <div class="fp-pills" id="live-link-mode">
+                <button class="fp-pill" type="button" data-link-mode="desktop">Desktop</button>
+                <button class="fp-pill" type="button" data-link-mode="web">Web</button>
+                <button class="fp-pill" type="button" data-link-mode="host">Host</button>
+              </div>
             </div>
             <div class="fp-foot">
               <span class="fp-meta" id="live-meta">—</span>
@@ -110,6 +118,7 @@
           id="global-search"
           class="search-box"
           type="search"
+          aria-label="Filter sessions"
           placeholder="Filter… (/)"
           autocomplete="off"
         />
@@ -118,7 +127,8 @@
     </header>
 
     <main class="stage" id="view-stage"></main>
-    <div class="ctx-menu" id="ctx-menu" role="menu" hidden></div>
+    <div class="ctx-menu" id="ctx-menu" role="menu" aria-label="Thread actions" hidden></div>
+    <button class="ctx-dismiss" type="button" aria-label="Dismiss thread actions"></button>
 
     <div class="modal-backdrop" id="modal-backdrop" hidden>
       <div class="modal-card" id="modal-card" role="dialog" aria-modal="true"></div>

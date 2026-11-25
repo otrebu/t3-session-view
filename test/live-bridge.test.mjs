@@ -41,7 +41,7 @@ const shellRow = (id, patch = {}) => ({
   ...patch,
 });
 
-async function setup(t) {
+async function setup(t, extraConfig = {}) {
   const shellOptions = {
     validToken: FEED_TOKEN,
     snapshot: {
@@ -71,7 +71,7 @@ async function setup(t) {
   const deepLinks = [];
   const app = await startServer({
     configFile: null,
-    config: { t3Origin },
+    config: { t3Origin, ...extraConfig },
     port: 0,
     ipv6: false,
     quiet: true,
@@ -450,4 +450,82 @@ test('refuses to bind to a non-loopback address', async () => {
     startServer({ configFile: null, config: { host: '0.0.0.0' }, port: 0, quiet: true, dataDir: path.join(os.tmpdir(), 't3sv-never-created') }),
     /loopback/,
   );
+});
+
+test('allows opt-in reverse-proxy origins/hosts and enforces Tailscale user allowlist', async (t) => {
+  const { app, api } = await setup(t, {
+    allowedOrigins: ['https://box.example.ts.net:4173'],
+    allowedHosts: ['box.example.ts.net:4173'],
+    allowedTailscaleUsers: ['alice@example.com'],
+  });
+
+  // Direct loopback remains accessible without Tailscale headers.
+  assert.equal((await api('/api/state')).status, 200);
+
+  // Proxied Tailscale Serve request from the allowed user passes.
+  const ok = await api('/api/state', undefined, {
+    origin: 'https://box.example.ts.net:4173',
+    'x-forwarded-host': 'box.example.ts.net:4173',
+    'tailscale-user-login': 'alice@example.com',
+    'sec-fetch-site': 'same-origin',
+  });
+  assert.equal(ok.status, 200);
+
+  // Cross-site fetches, foreign origins, and unlisted forwarded hosts are blocked.
+  assert.equal(
+    (await api('/api/state', undefined, {
+      origin: 'https://box.example.ts.net:4173',
+      'x-forwarded-host': 'box.example.ts.net:4173',
+      'tailscale-user-login': 'alice@example.com',
+      'sec-fetch-site': 'cross-site',
+    })).status,
+    403,
+  );
+  assert.equal(
+    (await api('/api/state', undefined, {
+      origin: 'https://evil.example',
+      'x-forwarded-host': 'box.example.ts.net:4173',
+      'tailscale-user-login': 'alice@example.com',
+    })).status,
+    403,
+  );
+  assert.equal(
+    (await api('/api/state', undefined, {
+      origin: 'https://box.example.ts.net:4173',
+      'x-forwarded-host': 'other.example.ts.net:4173',
+      'tailscale-user-login': 'alice@example.com',
+    })).status,
+    403,
+  );
+
+  // Proxied requests from an unlisted or missing Tailscale user are blocked on API and static routes.
+  assert.equal(
+    (await api('/api/state', undefined, {
+      origin: 'https://box.example.ts.net:4173',
+      'x-forwarded-host': 'box.example.ts.net:4173',
+      'tailscale-user-login': 'bob@example.com',
+    })).status,
+    403,
+  );
+  assert.equal(
+    (await api('/api/state', undefined, {
+      origin: 'https://box.example.ts.net:4173',
+      'x-forwarded-host': 'box.example.ts.net:4173',
+    })).status,
+    403,
+  );
+  const staticDenied = await fetch(`${app.origin}/`, {
+    headers: {
+      'x-forwarded-host': 'box.example.ts.net:4173',
+      'tailscale-user-login': 'bob@example.com',
+    },
+  });
+  assert.equal(staticDenied.status, 403);
+  const staticAllowed = await fetch(`${app.origin}/`, {
+    headers: {
+      'x-forwarded-host': 'box.example.ts.net:4173',
+      'tailscale-user-login': 'alice@example.com',
+    },
+  });
+  assert.equal(staticAllowed.status, 200);
 });
