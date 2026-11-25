@@ -328,7 +328,7 @@ const handleRequest = async (req, res) => {
       }
       const ALLOWED_ACTIONS = new Set([
         'settle', 'unsettle', 'pin', 'unpin', 'archive',
-        'snooze', 'unsnooze', 'mark_unread', 'rename',
+        'snooze', 'unsnooze', 'mark_unread', 'rename', 'regenerate_title',
         'interrupt', 'send',
       ]);
       const { action, environmentId, threadId, payload = {} } = (await readJsonBody(req)) || {};

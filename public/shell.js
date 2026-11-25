@@ -608,6 +608,7 @@ function openCtxMenu(x, y, thread) {
         ]),
     { id: 'mark_unread', label: 'Mark unread', tag: modeTag },
     { id: 'rename', label: 'Rename…', tag: modeTag },
+    { id: 'regenerate_title', label: 'Auto-rename', tag: modeTag },
     ...(isLive ? [{ id: 'interrupt', label: isSub ? 'Cancel subagent' : 'Interrupt run', tag: modeTag, danger: true }] : []),
     { id: 'archive', label: 'Archive', tag: modeTag, danger: true },
     { sep: true },
