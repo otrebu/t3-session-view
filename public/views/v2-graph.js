@@ -1103,14 +1103,26 @@ export default {
         edgesSvg.innerHTML = '';
         crossSvg.innerHTML = '';
         nodesLayer.innerHTML = '';
+        const f = currentData.filters || {};
+        const hasExtra = (f.subagents && f.subagents !== 'all') ||
+          (f.machine && f.machine !== 'all') ||
+          (f.status && f.status !== 'any') ||
+          (f.recency && f.recency !== 'any');
         emptyEl.textContent = currentData.search
           ? `No sessions matching “${currentData.search}”`
-          : 'No active sessions';
+          : currentData.scope === 'live'
+            ? 'No live sessions'
+            : hasExtra
+              ? 'No sessions match current filters'
+              : currentData.scope === 'all'
+                ? 'No sessions'
+                : 'No active sessions';
         emptyEl.hidden = false;
         return;
       }
 
       emptyEl.hidden = true;
+      emptyEl.textContent = '';
 
       // Track nodes that participate in cross-machine links
       const crossParticipantKeys = new Set();

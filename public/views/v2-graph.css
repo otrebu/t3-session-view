@@ -855,6 +855,10 @@
   pointer-events: none;
 }
 
+.v2-graph .v2-empty[hidden] {
+  display: none;
+}
+
 @media (max-width: 768px), (any-pointer: coarse) {
   .v2-graph .v2-controls { right: 6px; bottom: 6px; }
   .v2-graph .v2-ctrl-btn { height: 44px; min-width: 44px; }

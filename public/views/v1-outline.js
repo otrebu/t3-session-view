@@ -888,6 +888,12 @@ export default {
       if (emptyReason) {
         const empty = document.createElement('div');
         empty.className = 'v1-outline__empty';
+        const f = lastData?.filters || {};
+        const hasExtra = (f.subagents && f.subagents !== 'all') ||
+          (f.machine && f.machine !== 'all') ||
+          (f.status && f.status !== 'any') ||
+          (f.recency && f.recency !== 'any');
+        const scope = lastData?.scope || lastData?.filter || 'active';
 
         const title = document.createElement('div');
         title.className = 'v1-outline__empty-title';
@@ -896,15 +902,25 @@ export default {
             ? 'Loading sessions…'
             : emptyReason === 'search'
               ? `No sessions match “${search}”`
-              : 'No active sessions';
+              : scope === 'live'
+                ? 'No live sessions'
+                : hasExtra
+                  ? 'No sessions match current filters'
+                  : scope === 'all'
+                    ? 'No sessions'
+                    : 'No active sessions';
 
         const sub = document.createElement('div');
         sub.className = 'v1-outline__empty-sub';
         sub.textContent =
-          emptyReason === 'filter'
-            ? 'Switch to All in the top bar to browse settled sessions.'
-            : emptyReason === 'search'
-              ? 'Press Esc to clear the search filter.'
+          emptyReason === 'search'
+            ? 'Press Esc to clear the search filter.'
+            : emptyReason === 'filter'
+              ? scope === 'live'
+                ? 'Switch to Active or All in the top bar to see finished sessions.'
+                : hasExtra
+                  ? 'Reset Filters in the top bar to see more sessions.'
+                  : 'Switch to All in the top bar to browse settled sessions.'
               : '';
 
         empty.appendChild(title);

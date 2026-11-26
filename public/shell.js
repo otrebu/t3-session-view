@@ -243,8 +243,8 @@ function getViewData() {
   const filteredSnap = buildFilteredSnapshot();
   return {
     snapshot: filteredSnap,
-    // Views only understand 'active' | 'all'; shell already applied 'live' & extra filters
-    filter: state.filter === 'all' ? 'all' : 'active',
+    // Shell already applied 'live' & extra filters; only 'active' needs views to filter settled threads
+    filter: state.filter === 'active' ? 'active' : 'all',
     search: state.search,
     currentThreadId: state.snapshot?.currentThreadId || null,
     scope: state.filter,
@@ -303,6 +303,14 @@ async function focusThread(environmentId, threadId, title = '', modeOverride = n
 
 function populateMachinePills() {
   const envs = state.snapshot?.environments || [];
+  if (
+    state.filters.machine !== 'all' &&
+    envs.length > 0 &&
+    !envs.some((env) => env.environmentId === state.filters.machine)
+  ) {
+    state.filters.machine = 'all';
+    persistFilters();
+  }
   fpMachines.innerHTML = '';
 
   const allBtn = document.createElement('button');
