@@ -505,6 +505,46 @@
   opacity: 0.96;
 }
 
+.v2-graph .v2-node--done-subagent {
+  opacity: 0.52;
+  filter: saturate(0.45);
+  transition: opacity 0.15s ease, filter 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
+}
+
+.v2-graph .v2-node--done-subagent:hover,
+.v2-graph .v2-node--done-subagent.v2-node--peek {
+  opacity: 0.98;
+  filter: none;
+}
+
+.v2-graph .v2-node--done-group {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(18, 20, 26, 0.78);
+  border: 1px dashed var(--border-strong);
+  color: var(--fg-dim);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 11px;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.v2-graph .v2-node--done-group:hover,
+.v2-graph .v2-node--done-group.is-open {
+  color: var(--fg-muted);
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+.v2-graph .v2-edge--done {
+  stroke-dasharray: 4 4;
+  opacity: 0.36;
+}
+
 .v2-graph .v2-node--delegated-linked {
   border-color: rgba(167, 139, 250, 0.45);
 }

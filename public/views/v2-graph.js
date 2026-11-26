@@ -12,6 +12,10 @@ const PROJ_W = 196;
 const PROJ_H = 54;
 const THREAD_W = 268;
 const THREAD_H = 74;
+const DONE_GROUP_W = 192;
+const DONE_GROUP_H = 38;
+
+const LIVE_OR_ALERT_STATUSES = new Set(['running', 'waiting', 'starting', 'preparing', 'queued', 'failed']);
 
 const COL_GAP = 76;
 const NODE_V_GAP = 14;
@@ -233,8 +237,62 @@ function buildForest(data, collapseMap) {
 
       const nextAncestry = new Set(ancestry);
       nextAncestry.add(t.threadId);
-      const childNodes = rawChildren.map((c) => buildThreadNode(c, depth + 1, nextAncestry));
-      const totalDescendants = childNodes.reduce((acc, c) => acc + 1 + c.totalDescendants, 0);
+      const rawChildNodes = rawChildren.map((c) => buildThreadNode(c, depth + 1, nextAncestry));
+
+      const hasAttention = (n) => {
+        if (n.kind === 'done-group') return false;
+        if (
+          LIVE_OR_ALERT_STATUSES.has(n.thread.status) ||
+          n.thread.pinned ||
+          n.isCurrent
+        ) {
+          return true;
+        }
+        return (n.children || []).some(hasAttention);
+      };
+
+      const shiftDepth = (n, delta) => {
+        n.depth += delta;
+        for (const ch of n.children || []) shiftDepth(ch, delta);
+      };
+
+      const frontChildren = [];
+      const doneSubagents = [];
+      for (const cn of rawChildNodes) {
+        if (cn.thread.relationshipToParent === 'subagent' && !hasAttention(cn)) {
+          cn.isDoneSubagent = true;
+          doneSubagents.push(cn);
+        } else {
+          frontChildren.push(cn);
+        }
+      }
+
+      const childNodes = [...frontChildren];
+      if (doneSubagents.length > 0) {
+        for (const dn of doneSubagents) shiftDepth(dn, 1);
+        const groupKey = `done-group:${env.environmentId}:${t.threadId}`;
+        const groupCollapsed = q ? false : (collapseMap.has(groupKey) ? Boolean(collapseMap.get(groupKey)) : true);
+        const doneTotal = doneSubagents.reduce((acc, c) => acc + 1 + c.totalDescendants, 0);
+        childNodes.push({
+          key: groupKey,
+          kind: 'done-group',
+          env,
+          parentThreadId: t.threadId,
+          count: doneSubagents.length,
+          depth: depth + 1,
+          w: DONE_GROUP_W,
+          h: DONE_GROUP_H,
+          x: 0,
+          y: 0,
+          subtreeH: DONE_GROUP_H,
+          children: doneSubagents,
+          visibleChildren: groupCollapsed ? [] : doneSubagents,
+          collapsed: groupCollapsed,
+          totalDescendants: doneTotal,
+        });
+      }
+
+      const totalDescendants = rawChildNodes.reduce((acc, c) => acc + 1 + c.totalDescendants, 0);
 
       const userCollapsed = collapseMap.get(key);
       const collapsed = q ? false : Boolean(userCollapsed);
@@ -255,6 +313,7 @@ function buildForest(data, collapseMap) {
         collapsed,
         totalDescendants,
         isCurrent: t.threadId === currentThreadId,
+        isDoneSubagent: false,
       };
     };
 
@@ -276,13 +335,15 @@ function buildForest(data, collapseMap) {
         let delegated = 0;
         let latestTs = 0;
         const walk = (n) => {
-          total += 1;
-          if (!n.thread.settled) active += 1;
-          if (n.thread.status === 'running' || n.thread.status === 'waiting') live += 1;
-          if (n.thread.delegatedFrom) delegated += 1;
-          const ts = Date.parse(n.thread.updatedAt || '') || 0;
-          if (ts > latestTs) latestTs = ts;
-          for (const ch of n.children) walk(ch);
+          if (n.kind === 'thread') {
+            total += 1;
+            if (!n.thread.settled) active += 1;
+            if (LIVE_OR_ALERT_STATUSES.has(n.thread.status) && n.thread.status !== 'failed') live += 1;
+            if (n.thread.delegatedFrom) delegated += 1;
+            const ts = Date.parse(n.thread.updatedAt || '') || 0;
+            if (ts > latestTs) latestTs = ts;
+          }
+          for (const ch of n.children || []) walk(ch);
         };
         for (const n of nodes) walk(n);
         return { total, active, live, delegated, latestTs };
@@ -822,6 +883,7 @@ export default {
     function nodeLabel(node) {
       if (node.kind === 'env') return node.env.displayName || node.env.label || 'Environment';
       if (node.kind === 'project') return node.project.title || 'Project';
+      if (node.kind === 'done-group') return `${node.count} completed`;
       return cleanTitle(node.thread?.title || 'Thread');
     }
 
@@ -1068,6 +1130,9 @@ export default {
         const cls = ['v2-edge'];
         if (edge.from.kind === 'env') cls.push('v2-edge--env');
         if (edge.from.kind === 'thread') cls.push('v2-edge--subagent');
+        if (edge.to.kind === 'done-group' || edge.from.kind === 'done-group' || edge.to.isDoneSubagent) {
+          cls.push('v2-edge--done');
+        }
         if (edge.to.kind === 'thread') {
           if (edge.to.thread.status === 'running') cls.push('v2-edge--live');
           else if (edge.to.thread.status === 'waiting') cls.push('v2-edge--waiting');
@@ -1273,10 +1338,23 @@ export default {
               fitToNode(node, true);
             }
           });
+        } else if (node.kind === 'done-group') {
+          el.className = `v2-node v2-node--done-group${node.collapsed ? '' : ' is-open'}`;
+          el.title = node.collapsed
+            ? `Show ${node.count} completed subagent${node.count === 1 ? '' : 's'}`
+            : `Hide ${node.count} completed subagent${node.count === 1 ? '' : 's'}`;
+          el.innerHTML = `
+            <span class="v2-done-chev">${node.collapsed ? '▸' : '▾'}</span>
+            <span class="v2-done-text">${node.count} completed</span>
+          `;
+          nodeActions.set(node.key, () => {
+            toggleCollapse(node, { fitOnExpand: true });
+          });
         } else if (node.kind === 'thread') {
           const t = node.thread;
           const classes = ['v2-node', 'v2-node--thread'];
           if (node.depth > 0 || t.relationshipToParent === 'subagent') classes.push('v2-node--subagent');
+          if (node.isDoneSubagent) classes.push('v2-node--done-subagent');
           if (t.status === 'running') classes.push('v2-node--running');
           else if (t.status === 'waiting') classes.push('v2-node--waiting');
           if (t.settled) classes.push('v2-node--settled');
@@ -1392,7 +1470,7 @@ export default {
         el.addEventListener('pointerenter', (e) => {
           if (e.pointerType === 'mouse' && !pointers.size) {
             applyHover(node);
-            schedulePeek(el);
+            if (node.kind !== 'done-group') schedulePeek(el);
           }
         });
         el.addEventListener('pointerleave', () => {

@@ -380,7 +380,29 @@ export default {
       openingKey: null,
       openingTimer: null,
       lastFocusCall: { key: null, ts: 0 },
+      expandedDoneParents: new Set(),
     };
+
+    const LIVE_OR_ALERT = new Set(['running', 'waiting', 'starting', 'preparing', 'queued', 'failed']);
+
+    function hasAttentionInSubtree(node, model, ancestors) {
+      if (
+        LIVE_OR_ALERT.has(node.status) ||
+        node.pinned ||
+        node.threadId === model.currentThreadId
+      ) {
+        return true;
+      }
+      const nextAnc = new Set(ancestors);
+      nextAnc.add(node.key);
+      return model
+        .getVisibleChildren(node, nextAnc)
+        .some((ch) => hasAttentionInSubtree(ch, model, nextAnc));
+    }
+
+    function isDoneSubagent(node, model, ancestors) {
+      return node.relationshipToParent === 'subagent' && !hasAttentionInSubtree(node, model, ancestors);
+    }
 
     function triggerFocusThread(node) {
       if (!node) return;
@@ -714,16 +736,53 @@ export default {
       const depth = col.index - 1; // 0 for Col 2, 1 for Col 3, etc.
       const ancestorSet = new Set(ui.selectedPath.slice(0, depth));
 
-      for (const thread of col.threads) {
-        const row = buildThreadRow(thread, col, depth, ancestorSet, model);
-        body.appendChild(row);
+      if (depth > 0) {
+        const frontThreads = [];
+        const doneSubagents = [];
+        for (const thread of col.threads) {
+          if (isDoneSubagent(thread, model, ancestorSet)) doneSubagents.push(thread);
+          else frontThreads.push(thread);
+        }
+
+        for (const thread of frontThreads) {
+          body.appendChild(buildThreadRow(thread, col, depth, ancestorSet, model, false));
+        }
+
+        if (doneSubagents.length > 0) {
+          const parentKey = col.parentNode?.key || `col:${col.index}`;
+          const selectedIsDone = doneSubagents.some((t) => t.key === col.selectedKey);
+          const isOpen = Boolean(model.search) || selectedIsDone || ui.expandedDoneParents.has(parentKey);
+
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = `v3-done-toggle${isOpen ? ' is-open' : ''}`;
+          toggle.setAttribute('aria-expanded', String(isOpen));
+          toggle.innerHTML = `<span class="v3-done-chev">${isOpen ? '▾' : '▸'}</span><span>${doneSubagents.length} completed ${doneSubagents.length === 1 ? 'subagent' : 'subagents'}</span>`;
+          toggle.addEventListener('click', () => {
+            if (ui.expandedDoneParents.has(parentKey)) ui.expandedDoneParents.delete(parentKey);
+            else ui.expandedDoneParents.add(parentKey);
+            render();
+          });
+          body.appendChild(toggle);
+
+          if (isOpen) {
+            for (const thread of doneSubagents) {
+              body.appendChild(buildThreadRow(thread, col, depth, ancestorSet, model, true));
+            }
+          }
+        }
+      } else {
+        for (const thread of col.threads) {
+          const row = buildThreadRow(thread, col, depth, ancestorSet, model, false);
+          body.appendChild(row);
+        }
       }
 
       colEl.appendChild(body);
       return colEl;
     }
 
-    function buildThreadRow(thread, col, depth, ancestorSet, model) {
+    function buildThreadRow(thread, col, depth, ancestorSet, model, isDone = false) {
       const nextAncestors = new Set(ancestorSet);
       nextAncestors.add(thread.key);
       const children = model.getVisibleChildren(thread, nextAncestors);
@@ -737,6 +796,7 @@ export default {
         'v3-thread-row',
         isSelected ? 'is-selected' : '',
         thread.settled ? 'is-settled' : '',
+        isDone ? 'is-done-subagent' : '',
         isCurrent ? 'is-current' : '',
         ui.openingKey === thread.key ? 'is-opening' : '',
       ]

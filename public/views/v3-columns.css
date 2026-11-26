@@ -388,6 +388,46 @@
   opacity: 0.92;
 }
 
+.v3-columns .v3-thread-row.is-done-subagent {
+  opacity: 0.52;
+  filter: saturate(0.45);
+}
+.v3-columns .v3-thread-row.is-done-subagent:hover,
+.v3-columns .v3-thread-row.is-done-subagent.is-selected {
+  opacity: 0.94;
+  filter: saturate(0.95);
+}
+
+.v3-columns .v3-done-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 6px 0 4px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.v3-columns .v3-done-toggle:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--fg-muted);
+}
+.v3-columns .v3-done-toggle.is-open {
+  border-style: solid;
+  color: var(--fg-muted);
+}
+.v3-columns .v3-done-chev {
+  font-size: 10px;
+  opacity: 0.85;
+}
+
 /* Ancestor / inactive column selection */
 .v3-columns .v3-thread-row.is-selected {
   background: var(--surface-2);

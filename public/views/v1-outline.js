@@ -514,6 +514,7 @@ export default {
 
     // Persisted UI state across live SSE updates
     const collapsed = new Set();
+    const expandedDoneGroups = new Set();
     let kbdKey = null;
     let navItems = []; // ordered list of navigable rows for keyboard control
     let lastData = getData();
@@ -561,6 +562,24 @@ export default {
       }
     }
 
+    const LIVE_OR_ALERT = new Set(['running', 'waiting', 'starting', 'preparing', 'queued', 'failed']);
+
+    function hasAttentionInSubtree(n, currentThreadId) {
+      if (
+        LIVE_OR_ALERT.has(n.thread.status) ||
+        n.thread.pinned ||
+        n.thread.threadId === currentThreadId ||
+        (n.pendingLeaves && n.pendingLeaves.length > 0)
+      ) {
+        return true;
+      }
+      return (n.children || []).some((ch) => hasAttentionInSubtree(ch, currentThreadId));
+    }
+
+    function isDoneSubagentNode(n, currentThreadId) {
+      return n.thread.relationshipToParent === 'subagent' && !hasAttentionInSubtree(n, currentThreadId);
+    }
+
     function renderThreadNode({
       node,
       ancestorRails,
@@ -580,6 +599,7 @@ export default {
       row.className = 'v1-outline__row v1-outline__row--thread';
       if (depth > 0) row.classList.add('v1-outline__row--nested');
       if (node.thread.settled) row.classList.add('is-settled');
+      if (isDoneSubagentNode(node, currentThreadId)) row.classList.add('is-done-subagent');
       if (node.thread.threadId === currentThreadId) row.classList.add('is-current');
       row.setAttribute('role', 'treeitem');
       row.setAttribute('aria-level', String(depth + 2));
@@ -724,15 +744,25 @@ export default {
       navItems.push(navEntry);
 
       if (hasChildren && !nodeCollapsed) {
-        const totalChildRows = node.children.length + node.pendingLeaves.length;
+        const frontChildren = [];
+        const doneSubagents = [];
+        for (const child of node.children) {
+          if (isDoneSubagentNode(child, currentThreadId)) doneSubagents.push(child);
+          else frontChildren.push(child);
+        }
+
+        const hasDoneGroup = doneSubagents.length > 0;
+        const doneGroupKey = `done:${node.key}`;
+        const doneExpanded = Boolean(search) || expandedDoneGroups.has(doneGroupKey);
+        const totalTopSlots = frontChildren.length + node.pendingLeaves.length + (hasDoneGroup ? 1 : 0);
         const nextRails = [...ancestorRails, !isLast];
 
-        node.children.forEach((child, idx) => {
+        frontChildren.forEach((child, idx) => {
           if (idx === 0) navEntry.firstChildKey = child.key;
           renderThreadNode({
             node: child,
             ancestorRails: nextRails,
-            isLast: idx === totalChildRows - 1,
+            isLast: idx === totalTopSlots - 1,
             depth: depth + 1,
             parentKey: node.key,
             nowMs,
@@ -743,10 +773,10 @@ export default {
         });
 
         node.pendingLeaves.forEach((leaf, pIdx) => {
-          const overallIdx = node.children.length + pIdx;
+          const overallIdx = frontChildren.length + pIdx;
           const leafRow = document.createElement('div');
           leafRow.className = 'v1-outline__row v1-outline__row--pending';
-          leafRow.appendChild(createGuides(nextRails, overallIdx === totalChildRows - 1, 28, true));
+          leafRow.appendChild(createGuides(nextRails, overallIdx === totalTopSlots - 1, 28, true));
 
           const dotWrap = document.createElement('span');
           dotWrap.className = 'v1-outline__status-wrap';
@@ -774,6 +804,71 @@ export default {
 
           parentContainer.appendChild(leafRow);
         });
+
+        if (hasDoneGroup) {
+          const groupRow = document.createElement('div');
+          groupRow.className = 'v1-outline__row v1-outline__row--done-group';
+          groupRow.setAttribute('role', 'button');
+          groupRow.setAttribute('aria-expanded', String(doneExpanded));
+          groupRow.dataset.key = doneGroupKey;
+          groupRow.appendChild(createGuides(nextRails, true, 28, false));
+
+          const slot = document.createElement('span');
+          slot.className = 'v1-outline__node-slot';
+          if (doneExpanded) slot.appendChild(createParentStem(28));
+
+          const chev = document.createElement('span');
+          chev.className = `v1-outline__chev${doneExpanded ? ' is-open' : ''}`;
+          chev.appendChild(createChevronIcon());
+          slot.appendChild(chev);
+          groupRow.appendChild(slot);
+
+          const label = document.createElement('span');
+          label.className = 'v1-outline__done-label';
+          label.textContent = `${doneSubagents.length} completed ${doneSubagents.length === 1 ? 'subagent' : 'subagents'}`;
+          groupRow.appendChild(label);
+
+          const toggleDoneGroup = () => {
+            if (expandedDoneGroups.has(doneGroupKey)) expandedDoneGroups.delete(doneGroupKey);
+            else expandedDoneGroups.add(doneGroupKey);
+            render(lastData);
+          };
+          groupRow.addEventListener('click', (e) => {
+            e.stopPropagation();
+            kbdKey = doneGroupKey;
+            toggleDoneGroup();
+          });
+
+          parentContainer.appendChild(groupRow);
+          if (!navEntry.firstChildKey) navEntry.firstChildKey = doneGroupKey;
+          navItems.push({
+            key: doneGroupKey,
+            type: 'done-group',
+            el: groupRow,
+            parentKey: node.key,
+            hasChildren: true,
+            isCollapsed: !doneExpanded,
+            firstChildKey: doneExpanded ? doneSubagents[0]?.key || null : null,
+            activate: toggleDoneGroup,
+          });
+
+          if (doneExpanded) {
+            const doneRails = [...nextRails, false];
+            doneSubagents.forEach((child, dIdx) => {
+              renderThreadNode({
+                node: child,
+                ancestorRails: doneRails,
+                isLast: dIdx === doneSubagents.length - 1,
+                depth: depth + 2,
+                parentKey: doneGroupKey,
+                nowMs,
+                currentThreadId,
+                search,
+                parentContainer,
+              });
+            });
+          }
+        }
       }
     }
 
@@ -1005,7 +1100,8 @@ export default {
         e.preventDefault();
         const item = navItems[curIdx];
         if (item.hasChildren && !item.isCollapsed && !(lastData?.search || '').trim()) {
-          toggleCollapse(item.key);
+          if (item.type === 'done-group') item.activate();
+          else toggleCollapse(item.key);
           updateKbdHighlight(true);
         } else if (item.parentKey) {
           kbdKey = item.parentKey;
@@ -1016,7 +1112,8 @@ export default {
         e.preventDefault();
         const item = navItems[curIdx];
         if (item.hasChildren && item.isCollapsed) {
-          toggleCollapse(item.key);
+          if (item.type === 'done-group') item.activate();
+          else toggleCollapse(item.key);
           updateKbdHighlight(true);
         } else if (item.hasChildren && item.firstChildKey) {
           kbdKey = item.firstChildKey;

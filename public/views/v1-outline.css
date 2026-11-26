@@ -488,6 +488,38 @@
   color: var(--fg-muted);
 }
 
+.v1-outline__row.is-done-subagent {
+  opacity: 0.56;
+  transition: opacity 0.14s ease, background 0.12s ease;
+}
+.v1-outline__row.is-done-subagent:hover,
+.v1-outline__row.is-done-subagent.is-kbd {
+  opacity: 0.94;
+}
+.v1-outline__row.is-done-subagent .v1-outline__title {
+  color: var(--fg-muted);
+}
+.v1-outline__row.is-done-subagent .v1-outline__dot {
+  filter: saturate(0.25);
+  opacity: 0.72;
+}
+
+.v1-outline__row--done-group {
+  height: 28px;
+  cursor: pointer;
+  color: var(--fg-dim);
+}
+.v1-outline__row--done-group:hover {
+  color: var(--fg-muted);
+}
+.v1-outline__done-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: inherit;
+  margin-left: 2px;
+  letter-spacing: 0.01em;
+}
+
 .v1-outline__row--pending .v1-outline__title {
   font-size: 12px;
   font-style: italic;

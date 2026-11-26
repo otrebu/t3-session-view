@@ -128,8 +128,10 @@ function isSubagentThread(t) {
   );
 }
 
+const LIVE_STATUSES = new Set(['running', 'waiting', 'starting', 'preparing', 'queued']);
+
 function isLiveStatus(status) {
-  return status === 'running' || status === 'waiting';
+  return LIVE_STATUSES.has(status);
 }
 
 function countExtraFilters() {
