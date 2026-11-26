@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 
 import { createT3Mcp } from './lib/t3-mcp.mjs';
 import { createT3ShellFeed } from './lib/t3-shell-feed.mjs';
+import { createT3Summarizer } from './lib/t3-summarizer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -290,6 +291,7 @@ export async function startServer(options = {}) {
   // Declared up front: either factory may call back before the other exists.
   let mcp = null;
   let feed = null;
+  let summarizer = null;
   let pushWasConnected = false;
   let localHeldSince = null; // set when push drops; cleared by the next MCP full local sweep
   let holdTimer = null;
@@ -358,6 +360,16 @@ export async function startServer(options = {}) {
       publishStatus();
     },
     backoff: options.feedBackoff,
+    logger: log,
+  });
+
+  summarizer = createT3Summarizer({
+    storeFile: path.join(dataDir, 'summaries.json'),
+    mcp,
+    getSnapshot: () => state.snapshot,
+    getEnvironmentAliases: () => config.environmentAliases || {},
+    modelSelection: config.summaryModelSelection || undefined,
+    onUpdate: (entries) => sendEvent('summaries', { entries }),
     logger: log,
   });
 
@@ -523,6 +535,16 @@ export async function startServer(options = {}) {
     const now = Date.now();
     optimistic = optimistic.filter((entry) => entry.until > now);
     for (const entry of optimistic) next = withOptimisticAction(next, entry);
+
+    // Hide the reusable Scratch summarizer helper thread so it never flickers into the views.
+    const helperThreadId = summarizer?.getHelperThreadId();
+    if (helperThreadId) {
+      next = next.map((env) => {
+        const list = env.threads || [];
+        if (!list.some((t) => t.threadId === helperThreadId)) return env;
+        return { ...env, threads: list.filter((t) => t.threadId !== helperThreadId) };
+      });
+    }
 
     if (JSON.stringify(next) === JSON.stringify(previous)) return;
     state.snapshot = { ...state.snapshot, environments: next, generatedAt: new Date().toISOString() };
@@ -780,6 +802,34 @@ export async function startServer(options = {}) {
         // T3 accepted it: reflect it now; the next push/poll confirms with real data.
         rememberOptimistic({ environmentId, threadId, action, payload: payload || {} });
         return sendJson(res, 200, { ok: true, mode: 'live', tool: outcome?.tool || null });
+      }
+
+      if (pathname === '/api/summaries' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, entries: summarizer.list() });
+      }
+
+      if (pathname === '/api/summarize' && req.method === 'POST') {
+        const body = (await readJsonBody(req)) || {};
+        const scope = body.scope === 'thread' ? 'thread' : 'overview';
+        const force = Boolean(body.force);
+        try {
+          const result = scope === 'thread'
+            ? await summarizer.summarizeThread({
+                environmentId: body.environmentId,
+                threadId: body.threadId,
+                force,
+              })
+            : await summarizer.summarizeOverview({
+                force,
+                machine: typeof body.machine === 'string' ? body.machine : 'all',
+                scope: typeof body.filter === 'string' ? body.filter : 'active',
+              });
+          return sendJson(res, 200, { ok: true, entry: result.entry, cached: result.cached });
+        } catch (err) {
+          if (err.code === 'not_found') return sendJson(res, 404, { error: err.message });
+          if (err.code === 'bad_request') return sendJson(res, 400, { error: err.message });
+          return sendLiveError(res, err);
+        }
       }
 
       if (isApi) return sendJson(res, 404, { error: 'Not found' });
