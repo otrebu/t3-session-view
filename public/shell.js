@@ -72,9 +72,8 @@ const liveMeta = document.getElementById('live-meta');
 const liveSync = document.getElementById('live-sync');
 const toastEl = document.getElementById('toast');
 const filterBtn = document.getElementById('filter-btn');
-const summaryBtn = document.getElementById('summary-btn');
+const summaryBusyPill = document.getElementById('summary-btn');
 const summaryLabel = document.getElementById('summary-label');
-const summaryDot = document.getElementById('summary-dot');
 const filterPop = document.getElementById('filter-pop');
 const filterBadge = document.getElementById('filter-badge');
 const fpMachines = document.getElementById('fp-machines');
@@ -623,6 +622,7 @@ function closeModal(value = null) {
   modalBackdrop.hidden = true;
   modalCard.classList.remove('is-summary');
   modalCard.innerHTML = '';
+  openSummaryThread = null;
   resolvePrompt?.(value);
   resolvePrompt = null;
 }
@@ -759,19 +759,27 @@ function formatStamp(iso) {
   return `${formatRelAgo(iso)} · ${hm}`;
 }
 
-function overviewSummaryKey() {
-  return state.filters.machine && state.filters.machine !== 'all'
-    ? `overview:${state.filters.machine}`
-    : 'overview';
-}
-
-function latestActiveTimestamp(machine = 'all') {
-  let latest = null;
-  for (const env of state.snapshot?.environments || []) {
-    if (machine && machine !== 'all' && env.environmentId !== machine) continue;
-    for (const t of env.threads || []) {
-      if (t.settled) continue;
-      if (t.updatedAt && (!latest || t.updatedAt > latest)) latest = t.updatedAt;
+function latestSubtreeUpdatedAt(environmentId, threadId) {
+  const all = getAllThreads();
+  const byParent = new Map();
+  let root = null;
+  for (const t of all) {
+    if (t.threadId === threadId && t._env.environmentId === environmentId) root = t;
+    const pid = t.parentThreadId || t.delegatedFrom?.threadId || null;
+    if (!pid) continue;
+    if (!byParent.has(pid)) byParent.set(pid, []);
+    byParent.get(pid).push(t);
+  }
+  let latest = root?.updatedAt || null;
+  const seen = new Set([threadId]);
+  const queue = [threadId];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const ch of byParent.get(cur) || []) {
+      if (seen.has(ch.threadId)) continue;
+      seen.add(ch.threadId);
+      if (ch.updatedAt && (!latest || ch.updatedAt > latest)) latest = ch.updatedAt;
+      queue.push(ch.threadId);
     }
   }
   return latest;
@@ -781,24 +789,15 @@ function isSummaryStale(entry) {
   if (!entry?.generatedAt) return false;
   const gen = Date.parse(entry.generatedAt);
   if (!Number.isFinite(gen)) return false;
-  let sourceIso = entry.sourceUpdatedAt || null;
-  if (entry.scope === 'thread') {
-    const live = findThreadByIds(entry.environmentId, entry.threadId);
-    if (live?.updatedAt) sourceIso = live.updatedAt;
-  } else {
-    const liveLatest = latestActiveTimestamp(entry.machine || 'all');
-    if (liveLatest) sourceIso = liveLatest;
-  }
+  const sourceIso =
+    (entry.scope === 'thread' && latestSubtreeUpdatedAt(entry.environmentId, entry.threadId)) ||
+    entry.sourceUpdatedAt ||
+    null;
   const src = Date.parse(sourceIso || '');
   return Number.isFinite(src) && src > gen + 1000;
 }
 
-function syncSummaryIndicator() {
-  if (!summaryDot) return;
-  const entry = state.summaries[overviewSummaryKey()];
-  summaryDot.hidden = !entry;
-  if (entry) summaryDot.classList.toggle('is-stale', isSummaryStale(entry));
-}
+function syncSummaryIndicator() {}
 
 function renderHistoryHtml(history) {
   if (!Array.isArray(history) || !history.length) return '';
@@ -829,95 +828,67 @@ function renderSummaryBody(entry) {
       ${stale ? '<span class="sum-stale-pill">New activity since summary</span>' : ''}
     </div>`;
 
-  if (entry.scope === 'thread') {
-    const d = entry.data || {};
-    const stage = d.stage || 'in_progress';
-    const pct = Number.isFinite(d.progressPct) ? d.progressPct : 0;
-    const items = Array.isArray(d.items) ? d.items : [];
-    return `
-      ${metaBar}
-      <div class="sum-hero">
-        <div class="sum-hero-top">
-          <div class="sum-headline">${escHtml(d.headline || entry.title || 'Status')}</div>
-          <span class="sum-stage sum-stage--${escHtml(stage)}">${escHtml(STAGE_LABELS[stage] || stage)}</span>
-        </div>
-        <div class="sum-bar-row">
-          <div class="sum-bar-track"><div class="sum-bar-fill sum-bar-fill--${escHtml(stage)}" style="width:${pct}%"></div></div>
-          <span class="sum-bar-pct">${pct}%</span>
-        </div>
-        ${d.summary ? `<div class="sum-text">${escHtml(d.summary)}</div>` : ''}
-        ${d.waitingOnYou ? `<div class="sum-waiting"><strong>Needs you:</strong> ${escHtml(d.waitingOnYou)}</div>` : ''}
-        ${d.nextStep ? `<div class="sum-next"><strong>Next:</strong> ${escHtml(d.nextStep)}</div>` : ''}
-      </div>
-      ${
-        items.length
-          ? `<div class="sum-list">
-              ${items
-                .map(
-                  (it) => `
-                <div class="sum-item">
-                  <span class="sum-item-ico sum-item-ico--${escHtml(it.status || 'todo')}">${ITEM_ICONS[it.status] || '○'}</span>
-                  <div class="sum-item-body">
-                    <div class="sum-item-label">${escHtml(it.label)}</div>
-                    ${it.note ? `<div class="sum-item-note">${escHtml(it.note)}</div>` : ''}
-                  </div>
-                </div>`
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
-      ${renderHistoryHtml(entry.history)}`;
-  }
-
   const d = entry.data || {};
-  const pct = Number.isFinite(d.overallProgressPct) ? d.overallProgressPct : 0;
-  const tracks = Array.isArray(d.tracks) ? d.tracks : [];
-  const counts = {};
-  for (const tr of tracks) counts[tr.stage || 'in_progress'] = (counts[tr.stage || 'in_progress'] || 0) + 1;
-  const countChips = Object.entries(counts)
-    .map(([st, n]) => `<span class="sum-count-chip">${n} ${escHtml((STAGE_LABELS[st] || st).toLowerCase())}</span>`)
-    .join('');
+  const stage = d.stage || 'in_progress';
+  const pct = Number.isFinite(d.progressPct) ? d.progressPct : 0;
+  const items = Array.isArray(d.items) ? d.items : [];
+  const children = Array.isArray(d.children) ? d.children : [];
 
   return `
     ${metaBar}
     <div class="sum-hero">
       <div class="sum-hero-top">
-        <div class="sum-headline">${escHtml(d.headline || 'Where things stand')}</div>
-        <span class="sum-count-chip">${tracks.length} ${tracks.length === 1 ? 'track' : 'tracks'}</span>
+        <div class="sum-headline">${escHtml(d.headline || entry.title || 'Status')}</div>
+        <span class="sum-stage sum-stage--${escHtml(stage)}">${escHtml(STAGE_LABELS[stage] || stage)}</span>
       </div>
       <div class="sum-bar-row">
-        <div class="sum-bar-track"><div class="sum-bar-fill${pct >= 100 ? ' sum-bar-fill--done' : ''}" style="width:${pct}%"></div></div>
+        <div class="sum-bar-track"><div class="sum-bar-fill sum-bar-fill--${escHtml(stage)}" style="width:${pct}%"></div></div>
         <span class="sum-bar-pct">${pct}%</span>
       </div>
       ${d.summary ? `<div class="sum-text">${escHtml(d.summary)}</div>` : ''}
-      ${countChips ? `<div class="sum-counts">${countChips}</div>` : ''}
+      ${d.waitingOnYou ? `<div class="sum-waiting"><strong>Needs you:</strong> ${escHtml(d.waitingOnYou)}</div>` : ''}
+      ${d.nextStep ? `<div class="sum-next"><strong>Next:</strong> ${escHtml(d.nextStep)}</div>` : ''}
     </div>
     ${
-      tracks.length
-        ? `<div class="sum-list">
-            ${tracks
-              .map((tr) => {
-                const st = tr.stage || 'in_progress';
-                const tp = Number.isFinite(tr.progressPct) ? tr.progressPct : 0;
-                const sub = [tr.machine, tr.project].filter(Boolean).join(' · ');
+      items.length
+        ? `<div class="sum-section-title">Progress breakdown</div>
+           <div class="sum-list">
+            ${items
+              .map(
+                (it) => `
+              <div class="sum-item">
+                <span class="sum-item-ico sum-item-ico--${escHtml(it.status || 'todo')}">${ITEM_ICONS[it.status] || '○'}</span>
+                <div class="sum-item-body">
+                  <div class="sum-item-label">${escHtml(it.label)}</div>
+                  ${it.note ? `<div class="sum-item-note">${escHtml(it.note)}</div>` : ''}
+                </div>
+              </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+    ${
+      children.length
+        ? `<div class="sum-section-title">Child threads &amp; subagents (${children.length})</div>
+           <div class="sum-list">
+            ${children
+              .map((ch) => {
+                const st = ch.stage || 'in_progress';
+                const cp = Number.isFinite(ch.progressPct) ? ch.progressPct : 0;
+                const sub = [ch.relationship, ch.machine].filter(Boolean).join(' · ');
                 return `
-                <div class="sum-track" data-sum-env="${escHtml(tr.environmentId || '')}" data-sum-thread="${escHtml(tr.threadId || '')}">
+                <div class="sum-track" data-sum-env="${escHtml(ch.environmentId || '')}" data-sum-thread="${escHtml(ch.threadId || '')}">
                   <div class="sum-track-top">
-                    <button type="button" class="sum-track-title" data-sum-open title="Open thread in T3 Code">${escHtml(tr.title)}</button>
+                    <button type="button" class="sum-track-title" data-sum-open title="Open thread in T3 Code">${escHtml(ch.title)}</button>
                     <span class="sum-stage sum-stage--${escHtml(st)}">${escHtml(STAGE_LABELS[st] || st)}</span>
                   </div>
                   ${sub ? `<div class="sum-track-sub">${escHtml(sub)}</div>` : ''}
                   <div class="sum-bar-row">
-                    <div class="sum-bar-track"><div class="sum-bar-fill sum-bar-fill--${escHtml(st)}" style="width:${tp}%"></div></div>
-                    <span class="sum-bar-pct">${tp}%</span>
+                    <div class="sum-bar-track"><div class="sum-bar-fill sum-bar-fill--${escHtml(st)}" style="width:${cp}%"></div></div>
+                    <span class="sum-bar-pct">${cp}%</span>
                   </div>
-                  ${tr.summary ? `<div class="sum-text">${escHtml(tr.summary)}</div>` : ''}
-                  ${tr.waitingOnYou ? `<div class="sum-waiting"><strong>Needs you:</strong> ${escHtml(tr.waitingOnYou)}</div>` : ''}
-                  <div class="sum-track-foot">
-                    <span class="sum-next">${tr.nextStep ? `<strong>Next:</strong> ${escHtml(tr.nextStep)}` : ''}</span>
-                    ${tr.threadId && tr.environmentId ? '<button type="button" class="sum-mini-btn" data-sum-detail>Breakdown</button>' : ''}
-                  </div>
+                  ${ch.note ? `<div class="sum-text">${escHtml(ch.note)}</div>` : ''}
                 </div>`;
               })
               .join('')}
@@ -927,36 +898,70 @@ function renderSummaryBody(entry) {
     ${renderHistoryHtml(entry.history)}`;
 }
 
-let activeSummaryJobs = 0;
-const inflightSummaries = new Map();
+let hoveredThreadRef = null;
+let openSummaryThread = null;
+const inflightSummaries = new Map(); // key -> { title, promise }
 
-function setSummaryBusyUi() {
-  if (!summaryBtn) return;
-  const busy = activeSummaryJobs > 0;
-  summaryBtn.classList.toggle('is-busy', busy);
-  summaryBtn.setAttribute('aria-busy', String(busy));
-  if (summaryLabel) summaryLabel.textContent = busy ? 'Summarizing…' : 'Summary';
+stage.addEventListener('pointerover', (e) => {
+  const el = e.target.closest?.('[data-thread-id]');
+  if (el) {
+    hoveredThreadRef = { envId: el.dataset.envId, threadId: el.dataset.threadId };
+  }
+});
+stage.addEventListener('pointerout', (e) => {
+  const leaving = e.target.closest?.('[data-thread-id]');
+  if (!leaving) return;
+  const entering = e.relatedTarget?.closest?.('[data-thread-id]');
+  if (!entering) hoveredThreadRef = null;
+});
+stage.addEventListener('pointerleave', () => { hoveredThreadRef = null; });
+
+function resolveTargetThreadForShortcut() {
+  if (hoveredThreadRef) {
+    const found = findThreadByIds(hoveredThreadRef.envId, hoveredThreadRef.threadId);
+    if (found) return found;
+  }
+  const el =
+    stage.querySelector('.is-kbd[data-thread-id]') ||
+    stage.querySelector('.v2-node--focused[data-thread-id]') ||
+    [...stage.querySelectorAll('.v3-thread-row.is-selected[data-thread-id]')].pop() ||
+    null;
+  if (el) {
+    const found = findThreadByIds(el.dataset.envId, el.dataset.threadId);
+    if (found) return found;
+  }
+  return null;
 }
 
-function showSummaryModal(entry, { scope = 'overview', thread = null } = {}) {
-  const isThread = scope === 'thread' && (thread || (entry.environmentId && entry.threadId));
-  const resolvedThread = thread || (isThread ? findThreadByIds(entry.environmentId, entry.threadId) : null);
-  const machine = isThread ? 'all' : entry.machine || state.filters.machine || 'all';
-  const titleText = isThread
-    ? `Summary · ${resolvedThread?.title || entry.title || 'Thread'}`
-    : machine !== 'all'
-      ? `Where things are · ${state.environmentAliases[machine] || 'Machine'}`
-      : 'Where things are';
+function setSummaryBusyUi() {
+  if (!summaryBusyPill) return;
+  const count = inflightSummaries.size;
+  summaryBusyPill.hidden = count === 0;
+  if (count > 0 && summaryLabel) {
+    const first = inflightSummaries.values().next().value;
+    summaryLabel.textContent = count > 1
+      ? `Summarizing ${count} threads…`
+      : `Summarizing ${first?.title || 'thread'}…`;
+  }
+}
+
+function showSummaryModal(entry, thread = null) {
+  const resolvedThread = thread || findThreadByIds(entry.environmentId, entry.threadId);
+  openSummaryThread = resolvedThread || {
+    threadId: entry.threadId,
+    title: entry.title || 'Thread',
+    _env: { environmentId: entry.environmentId },
+  };
+  const titleText = resolvedThread?.title || entry.title || 'Thread summary';
 
   modalCard.classList.add('is-summary');
   modalCard.innerHTML = `
     <div class="modal-head">
       <div class="sum-head-left">
-        ${isThread ? '<button class="sum-mini-btn" type="button" id="sum-back" title="Back to overall summary">← All</button>' : ''}
         <span class="modal-title">${escHtml(titleText)}</span>
       </div>
       <div class="sum-head-actions">
-        <button class="modal-btn" type="button" id="sum-refresh" title="Generate fresh summary (Shift+S)">Refresh</button>
+        <button class="modal-btn" type="button" id="sum-refresh" title="Refresh summary (Shift+S)">Refresh</button>
         <button class="modal-close" type="button" aria-label="Close">×</button>
       </div>
     </div>
@@ -968,10 +973,10 @@ function showSummaryModal(entry, { scope = 'overview', thread = null } = {}) {
   bodyEl.innerHTML = renderSummaryBody(entry);
 
   modalCard.querySelector('.modal-close').addEventListener('click', () => closeModal());
-  modalCard.querySelector('#sum-back')?.addEventListener('click', () => openSummaryModal({ scope: 'overview' }));
   modalCard.querySelector('#sum-refresh').addEventListener('click', () => {
+    const target = openSummaryThread;
     closeModal();
-    openSummaryModal({ scope: isThread ? 'thread' : 'overview', thread: resolvedThread, force: true });
+    if (target) openSummaryModal({ thread: target, force: true });
   });
 
   bodyEl.querySelectorAll('[data-sum-open]').forEach((btn) => {
@@ -982,56 +987,43 @@ function showSummaryModal(entry, { scope = 'overview', thread = null } = {}) {
       if (envId && tid) focusThread(envId, tid, btn.textContent || '');
     });
   });
-  bodyEl.querySelectorAll('[data-sum-detail]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const card = btn.closest('.sum-track');
-      const found = findThreadByIds(card?.dataset.sumEnv, card?.dataset.sumThread);
-      if (found) openSummaryModal({ scope: 'thread', thread: found });
-    });
-  });
 }
 
-async function openSummaryModal({ scope = 'overview', thread = null, force = false } = {}) {
-  const isThread = scope === 'thread' && thread;
-  const machine = isThread ? 'all' : state.filters.machine || 'all';
-  const key = isThread
-    ? `thread:${thread._env.environmentId}:${thread.threadId}`
-    : overviewSummaryKey();
+async function openSummaryModal({ thread = null, force = false } = {}) {
+  if (!thread) {
+    showToast('Hover or select a thread, then press S to summarize');
+    return;
+  }
+  const envId = thread._env?.environmentId;
+  const threadId = thread.threadId;
+  if (!envId || !threadId) return;
+  const key = `thread:${envId}:${threadId}`;
 
   const cached = !force ? state.summaries[key] : null;
   if (cached) {
-    showSummaryModal(cached, { scope: isThread ? 'thread' : 'overview', thread });
+    showSummaryModal(cached, thread);
     return;
   }
 
-  // Already generating this summary: keep the top-bar animation running and wait for it to pop up
   if (inflightSummaries.has(key)) {
     showToast('Summarizing… will open when ready');
     return;
   }
 
-  // Close any open summary modal while regenerating so the view stays unobstructed until ready
   if (!modalBackdrop.hidden && modalCard.classList.contains('is-summary')) {
     closeModal();
   }
 
-  activeSummaryJobs += 1;
-  setSummaryBusyUi();
-
-  const payload = isThread
-    ? { scope: 'thread', environmentId: thread._env.environmentId, threadId: thread.threadId, force }
-    : { scope: 'overview', machine, filter: state.filter, force };
-
-  const task = postJson('/api/summarize', payload)
+  const payload = { scope: 'thread', environmentId: envId, threadId, force };
+  const job = { title: thread.title || 'thread', promise: null };
+  job.promise = postJson('/api/summarize', payload)
     .then((data) => {
       if (!data?.entry) return;
       state.summaries[data.entry.key] = data.entry;
-      syncSummaryIndicator();
-      // Only pop up if user isn't mid-input in another dialog (Rename/Send)
       if (modalBackdrop.hidden || modalCard.classList.contains('is-summary')) {
-        showSummaryModal(data.entry, { scope: isThread ? 'thread' : 'overview', thread });
+        showSummaryModal(data.entry, thread);
       } else {
-        showToast('Summary ready — press S to view');
+        showToast(`Summary ready · ${thread.title}`);
       }
     })
     .catch((err) => {
@@ -1039,19 +1031,13 @@ async function openSummaryModal({ scope = 'overview', thread = null, force = fal
     })
     .finally(() => {
       inflightSummaries.delete(key);
-      activeSummaryJobs = Math.max(0, activeSummaryJobs - 1);
       setSummaryBusyUi();
     });
 
-  inflightSummaries.set(key, task);
-  return task;
+  inflightSummaries.set(key, job);
+  setSummaryBusyUi();
+  return job.promise;
 }
-
-summaryBtn?.addEventListener('click', (e) => {
-  if (!filterPop.hidden) setPopOpen(false);
-  if (!livePop.hidden) setLivePopOpen(false);
-  openSummaryModal({ scope: 'overview', force: e.shiftKey });
-});
 
 const ACTION_DONE = {
   settle: 'Settled', unsettle: 'Unsettled', pin: 'Pinned', unpin: 'Unpinned',
@@ -1109,10 +1095,10 @@ function openCtxMenu(x, y, thread) {
     { id: 'peek', label: 'Quick Peek', tag: modeTag, live: true },
     {
       id: 'summarize',
-      label: 'Summarize status',
+      label: 'Summarize thread & children',
       tag: state.summaries[`thread:${thread._env.environmentId}:${thread.threadId}`]
-        ? formatRelAgo(state.summaries[`thread:${thread._env.environmentId}:${thread.threadId}`].generatedAt)
-        : 'side chat',
+        ? `S · ${formatRelAgo(state.summaries[`thread:${thread._env.environmentId}:${thread.threadId}`].generatedAt)}`
+        : 'S',
       live: Boolean(state.summaries[`thread:${thread._env.environmentId}:${thread.threadId}`]),
     },
     { id: 'send', label: 'Send message…', tag: modeTag, live: true },
@@ -1177,7 +1163,7 @@ function openCtxMenu(x, y, thread) {
     } else if (cmd === 'peek') {
       openQuickPeek(thread);
     } else if (cmd === 'summarize') {
-      openSummaryModal({ scope: 'thread', thread });
+      openSummaryModal({ thread });
     } else if (cmd === 'send') {
       const text = await openPromptModal({
         title: `Send to: ${thread.title}`,
@@ -1378,9 +1364,11 @@ window.addEventListener('keydown', (e) => {
       if (e.key === 's') {
         e.preventDefault();
         closeModal();
-      } else if (e.key === 'S') {
+      } else if (e.key === 'S' && openSummaryThread) {
         e.preventDefault();
-        openSummaryModal({ scope: 'overview', force: true });
+        const target = openSummaryThread;
+        closeModal();
+        openSummaryModal({ thread: target, force: true });
       }
     }
     return;
@@ -1398,8 +1386,10 @@ window.addEventListener('keydown', (e) => {
     if (e.key === '2') mountView('v2');
     if (e.key === '3') mountView('v3');
     if (e.key === 'f' || e.key === 'F') setPopOpen(filterPop.hidden);
-    if (e.key === 's') openSummaryModal({ scope: 'overview' });
-    if (e.key === 'S') openSummaryModal({ scope: 'overview', force: true });
+    if (e.key === 's' || e.key === 'S') {
+      const target = resolveTargetThreadForShortcut();
+      openSummaryModal({ thread: target, force: e.key === 'S' });
+    }
   }
 });
 

@@ -63,11 +63,10 @@
           <button class="seg" data-filter="all">All</button>
         </div>
 
-        <button class="filter-btn summary-btn" id="summary-btn" type="button" title="Summary (S) · Fresh summary (Shift+S)">
+        <span class="summary-busy-pill" id="summary-btn" hidden role="status" aria-live="polite">
           <span class="summary-spin" aria-hidden="true"></span>
-          <span id="summary-label">Summary</span>
-          <span class="summary-dot" id="summary-dot" hidden></span>
-        </button>
+          <span id="summary-label">Summarizing…</span>
+        </span>
 
         <div class="filter-anchor">
           <button class="filter-btn" id="filter-btn" aria-expanded="false" aria-controls="filter-pop">

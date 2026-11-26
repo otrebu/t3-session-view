@@ -116,6 +116,17 @@ test('summarizeThread launches Scratch helper once, caches with timestamp, reuse
                 { label: 'Layout', status: 'done', note: 'Merged on main' },
                 { label: 'Charts', status: 'in_progress', note: 'Connecting live feed' },
               ],
+              children: [
+                {
+                  threadId: 't1-sub',
+                  environmentId: 'env-local',
+                  title: 'Subagent check',
+                  relationship: 'subagent',
+                  stage: 'done',
+                  progressPct: 100,
+                  note: 'Finished verification',
+                },
+              ],
               waitingOnYou: '',
               nextStep: 'Finish chart tests',
             },
@@ -139,6 +150,9 @@ test('summarizeThread launches Scratch helper once, caches with timestamp, reuse
     assert.equal(first.cached, false);
     assert.equal(first.entry.data.progressPct, 65);
     assert.equal(first.entry.data.stage, 'in_progress');
+    assert.equal(first.entry.data.children.length, 1);
+    assert.equal(first.entry.data.children[0].threadId, 't1-sub');
+    assert.ok(calls.some((c) => c.tool === 'readThread' && c.threadId === 't1-sub'));
     assert.ok(Date.parse(first.entry.generatedAt) > 0);
     assert.equal(sum.getHelperThreadId(), 'scratch-helper-1');
     assert.ok(calls.some((c) => c.tool === 't3_thread_launch' && c.args.scratch === true));
