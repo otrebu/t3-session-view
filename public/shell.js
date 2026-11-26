@@ -73,6 +73,7 @@ const liveSync = document.getElementById('live-sync');
 const toastEl = document.getElementById('toast');
 const filterBtn = document.getElementById('filter-btn');
 const summaryBtn = document.getElementById('summary-btn');
+const summaryLabel = document.getElementById('summary-label');
 const summaryDot = document.getElementById('summary-dot');
 const filterPop = document.getElementById('filter-pop');
 const filterBadge = document.getElementById('filter-badge');
@@ -926,14 +927,23 @@ function renderSummaryBody(entry) {
     ${renderHistoryHtml(entry.history)}`;
 }
 
-async function openSummaryModal({ scope = 'overview', thread = null, force = false } = {}) {
-  const isThread = scope === 'thread' && thread;
-  const machine = isThread ? 'all' : state.filters.machine || 'all';
-  const key = isThread
-    ? `thread:${thread._env.environmentId}:${thread.threadId}`
-    : overviewSummaryKey();
+let activeSummaryJobs = 0;
+const inflightSummaries = new Map();
+
+function setSummaryBusyUi() {
+  if (!summaryBtn) return;
+  const busy = activeSummaryJobs > 0;
+  summaryBtn.classList.toggle('is-busy', busy);
+  summaryBtn.setAttribute('aria-busy', String(busy));
+  if (summaryLabel) summaryLabel.textContent = busy ? 'Summarizing…' : 'Summary';
+}
+
+function showSummaryModal(entry, { scope = 'overview', thread = null } = {}) {
+  const isThread = scope === 'thread' && (thread || (entry.environmentId && entry.threadId));
+  const resolvedThread = thread || (isThread ? findThreadByIds(entry.environmentId, entry.threadId) : null);
+  const machine = isThread ? 'all' : entry.machine || state.filters.machine || 'all';
   const titleText = isThread
-    ? `Summary · ${thread.title}`
+    ? `Summary · ${resolvedThread?.title || entry.title || 'Thread'}`
     : machine !== 'all'
       ? `Where things are · ${state.environmentAliases[machine] || 'Machine'}`
       : 'Where things are';
@@ -946,7 +956,7 @@ async function openSummaryModal({ scope = 'overview', thread = null, force = fal
         <span class="modal-title">${escHtml(titleText)}</span>
       </div>
       <div class="sum-head-actions">
-        <button class="modal-btn" type="button" id="sum-refresh">Refresh</button>
+        <button class="modal-btn" type="button" id="sum-refresh" title="Generate fresh summary (Shift+S)">Refresh</button>
         <button class="modal-close" type="button" aria-label="Close">×</button>
       </div>
     </div>
@@ -955,75 +965,92 @@ async function openSummaryModal({ scope = 'overview', thread = null, force = fal
   modalBackdrop.hidden = false;
 
   const bodyEl = modalCard.querySelector('#sum-body');
-  const refreshBtn = modalCard.querySelector('#sum-refresh');
+  bodyEl.innerHTML = renderSummaryBody(entry);
+
   modalCard.querySelector('.modal-close').addEventListener('click', () => closeModal());
   modalCard.querySelector('#sum-back')?.addEventListener('click', () => openSummaryModal({ scope: 'overview' }));
+  modalCard.querySelector('#sum-refresh').addEventListener('click', () => {
+    closeModal();
+    openSummaryModal({ scope: isThread ? 'thread' : 'overview', thread: resolvedThread, force: true });
+  });
 
-  const bindTrackHandlers = () => {
-    bodyEl.querySelectorAll('[data-sum-open]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const card = btn.closest('.sum-track');
-        const envId = card?.dataset.sumEnv;
-        const tid = card?.dataset.sumThread;
-        if (envId && tid) focusThread(envId, tid, btn.textContent || '');
-      });
+  bodyEl.querySelectorAll('[data-sum-open]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const card = btn.closest('.sum-track');
+      const envId = card?.dataset.sumEnv;
+      const tid = card?.dataset.sumThread;
+      if (envId && tid) focusThread(envId, tid, btn.textContent || '');
     });
-    bodyEl.querySelectorAll('[data-sum-detail]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const card = btn.closest('.sum-track');
-        const found = findThreadByIds(card?.dataset.sumEnv, card?.dataset.sumThread);
-        if (found) openSummaryModal({ scope: 'thread', thread: found });
-      });
+  });
+  bodyEl.querySelectorAll('[data-sum-detail]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const card = btn.closest('.sum-track');
+      const found = findThreadByIds(card?.dataset.sumEnv, card?.dataset.sumThread);
+      if (found) openSummaryModal({ scope: 'thread', thread: found });
     });
-  };
+  });
+}
 
-  const runFetch = async (forceRefresh) => {
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = 'Summarizing…';
-    bodyEl.innerHTML = `
-      <div class="sum-loading">
-        <div class="sum-loading-bar"></div>
-        <div>${isThread ? 'Reading recent messages & building progress breakdown…' : 'Reading active sessions across machines & building progress breakdown…'}</div>
-      </div>`;
-    try {
-      const payload = isThread
-        ? { scope: 'thread', environmentId: thread._env.environmentId, threadId: thread.threadId, force: forceRefresh }
-        : { scope: 'overview', machine, filter: state.filter, force: forceRefresh };
-      const data = await postJson('/api/summarize', payload);
-      if (!bodyEl.isConnected) return;
-      if (data.entry) {
-        state.summaries[data.entry.key] = data.entry;
-        syncSummaryIndicator();
-        bodyEl.innerHTML = renderSummaryBody(data.entry);
-        bindTrackHandlers();
-      }
-    } catch (err) {
-      if (bodyEl.isConnected) {
-        bodyEl.innerHTML = `<div style="color:var(--danger);font-size:12px;">${escHtml(err.message)}</div>`;
-      }
-    } finally {
-      if (refreshBtn.isConnected) {
-        refreshBtn.disabled = false;
-        refreshBtn.textContent = 'Refresh';
-      }
-    }
-  };
-
-  refreshBtn.addEventListener('click', () => runFetch(true));
+async function openSummaryModal({ scope = 'overview', thread = null, force = false } = {}) {
+  const isThread = scope === 'thread' && thread;
+  const machine = isThread ? 'all' : state.filters.machine || 'all';
+  const key = isThread
+    ? `thread:${thread._env.environmentId}:${thread.threadId}`
+    : overviewSummaryKey();
 
   const cached = !force ? state.summaries[key] : null;
   if (cached) {
-    bodyEl.innerHTML = renderSummaryBody(cached);
-    bindTrackHandlers();
-  } else {
-    await runFetch(force);
+    showSummaryModal(cached, { scope: isThread ? 'thread' : 'overview', thread });
+    return;
   }
+
+  // Already generating this summary: keep the top-bar animation running and wait for it to pop up
+  if (inflightSummaries.has(key)) {
+    showToast('Summarizing… will open when ready');
+    return;
+  }
+
+  // Close any open summary modal while regenerating so the view stays unobstructed until ready
+  if (!modalBackdrop.hidden && modalCard.classList.contains('is-summary')) {
+    closeModal();
+  }
+
+  activeSummaryJobs += 1;
+  setSummaryBusyUi();
+
+  const payload = isThread
+    ? { scope: 'thread', environmentId: thread._env.environmentId, threadId: thread.threadId, force }
+    : { scope: 'overview', machine, filter: state.filter, force };
+
+  const task = postJson('/api/summarize', payload)
+    .then((data) => {
+      if (!data?.entry) return;
+      state.summaries[data.entry.key] = data.entry;
+      syncSummaryIndicator();
+      // Only pop up if user isn't mid-input in another dialog (Rename/Send)
+      if (modalBackdrop.hidden || modalCard.classList.contains('is-summary')) {
+        showSummaryModal(data.entry, { scope: isThread ? 'thread' : 'overview', thread });
+      } else {
+        showToast('Summary ready — press S to view');
+      }
+    })
+    .catch((err) => {
+      showToast(`Summary error: ${err.message}`);
+    })
+    .finally(() => {
+      inflightSummaries.delete(key);
+      activeSummaryJobs = Math.max(0, activeSummaryJobs - 1);
+      setSummaryBusyUi();
+    });
+
+  inflightSummaries.set(key, task);
+  return task;
 }
 
-summaryBtn?.addEventListener('click', () => {
+summaryBtn?.addEventListener('click', (e) => {
   if (!filterPop.hidden) setPopOpen(false);
   if (!livePop.hidden) setLivePopOpen(false);
-  openSummaryModal({ scope: 'overview' });
+  openSummaryModal({ scope: 'overview', force: e.shiftKey });
 });
 
 const ACTION_DONE = {
@@ -1346,7 +1373,18 @@ window.addEventListener('keydown', (e) => {
     setPopOpen(false);
     return;
   }
-  if (!modalBackdrop.hidden) return;
+  if (!modalBackdrop.hidden) {
+    if (modalCard.classList.contains('is-summary') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === 's') {
+        e.preventDefault();
+        closeModal();
+      } else if (e.key === 'S') {
+        e.preventDefault();
+        openSummaryModal({ scope: 'overview', force: true });
+      }
+    }
+    return;
+  }
   if (e.key === '/' && document.activeElement !== searchInput && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     searchInput.focus();
@@ -1360,7 +1398,8 @@ window.addEventListener('keydown', (e) => {
     if (e.key === '2') mountView('v2');
     if (e.key === '3') mountView('v3');
     if (e.key === 'f' || e.key === 'F') setPopOpen(filterPop.hidden);
-    if (e.key === 's' || e.key === 'S') openSummaryModal({ scope: 'overview' });
+    if (e.key === 's') openSummaryModal({ scope: 'overview' });
+    if (e.key === 'S') openSummaryModal({ scope: 'overview', force: true });
   }
 });
 

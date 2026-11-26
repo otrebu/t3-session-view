@@ -223,6 +223,43 @@ html, body {
 .summary-dot[hidden] { display: none; }
 .summary-dot.is-stale { background: var(--warn); }
 
+.summary-spin {
+  display: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.7px solid rgba(91, 155, 255, 0.28);
+  border-top-color: var(--accent);
+  animation: sum-spin 0.72s linear infinite;
+  flex-shrink: 0;
+}
+.summary-btn.is-busy {
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(91, 155, 255, 0.55);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.summary-btn.is-busy::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(91, 155, 255, 0.22), transparent);
+  transform: translateX(-100%);
+  animation: sum-shimmer 1.35s ease-in-out infinite;
+  pointer-events: none;
+}
+.summary-btn.is-busy .summary-spin { display: inline-block; }
+.summary-btn.is-busy .summary-dot { display: none; }
+
+@keyframes sum-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes sum-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
 .filter-pop {
   position: absolute;
   top: calc(100% + 7px);
