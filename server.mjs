@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 
-import { createT3Mcp } from './lib/t3-mcp.mjs';
+import { BATCH_ACTIONS, BATCH_MAX_TARGETS, createT3Mcp } from './lib/t3-mcp.mjs';
 import { createT3ShellFeed } from './lib/t3-shell-feed.mjs';
 import { createT3Summarizer } from './lib/t3-summarizer.mjs';
 
@@ -565,6 +565,23 @@ export async function startServer(options = {}) {
     timer.unref?.();
   }
 
+  /** Like rememberOptimistic for many threads at once: one snapshot update, one broadcast, one expiry. */
+  function rememberOptimisticBatch(entries) {
+    if (!entries.length) return;
+    const at = new Date().toISOString();
+    const until = Date.now() + OPTIMISTIC_TTL_MS;
+    let environments = state.snapshot.environments || [];
+    for (const entry of entries) {
+      const record = { ...entry, at, until };
+      optimistic.push(record);
+      environments = withOptimisticAction(environments, record);
+    }
+    state.snapshot = { ...state.snapshot, environments };
+    commit();
+    const timer = setTimeout(() => recompose('optimistic-expired'), OPTIMISTIC_TTL_MS + 50);
+    timer.unref?.();
+  }
+
   function findKnownThread(environmentId, threadId) {
     const env = (state.snapshot?.environments || []).find((e) => e.environmentId === environmentId);
     if (!env) return null;
@@ -802,6 +819,45 @@ export async function startServer(options = {}) {
         // T3 accepted it: reflect it now; the next push/poll confirms with real data.
         rememberOptimistic({ environmentId, threadId, action, payload: payload || {} });
         return sendJson(res, 200, { ok: true, mode: 'live', tool: outcome?.tool || null });
+      }
+
+      // Bulk settle / archive / settle & archive for a project or a thread and its children.
+      if (pathname === '/api/thread-batch-action' && req.method === 'POST') {
+        const { action, targets } = (await readJsonBody(req)) || {};
+        if (!BATCH_ACTIONS.has(action)) return sendJson(res, 400, { error: `Unsupported batch action: ${action}` });
+        if (!Array.isArray(targets) || targets.length === 0) {
+          return sendJson(res, 400, { error: 'Expected a non-empty targets array' });
+        }
+        if (targets.length > BATCH_MAX_TARGETS) {
+          return sendJson(res, 400, { error: `At most ${BATCH_MAX_TARGETS} targets per batch` });
+        }
+        const knownTargets = [];
+        const unknown = [];
+        for (const target of targets) {
+          const environmentId = target?.environmentId;
+          const threadId = target?.threadId;
+          if (typeof threadId !== 'string' || !threadId) return sendJson(res, 400, { error: 'Every target needs a threadId' });
+          if (findKnownThread(environmentId, threadId)) knownTargets.push({ environmentId, threadId });
+          else unknown.push({ environmentId: environmentId ?? null, threadId, error: 'Unknown environmentId or threadId' });
+        }
+        if (knownTargets.length === 0) return sendJson(res, 404, { error: 'None of the targets are known threads' });
+        let outcome;
+        try {
+          outcome = await mcp.threadBatchAction({ action, targets: knownTargets });
+        } catch (err) {
+          return sendLiveError(res, err);
+        }
+        // settle_archive ends archived, so the thread leaves the tree at once.
+        const optimisticAction = action === 'settle' ? 'settle' : 'archive';
+        rememberOptimisticBatch(outcome.succeeded.map(({ environmentId, threadId }) => ({ environmentId, threadId, action: optimisticAction })));
+        const failed = [...outcome.failed, ...unknown];
+        return sendJson(res, 200, {
+          ok: outcome.ok && unknown.length === 0,
+          action,
+          succeededCount: outcome.succeeded.length,
+          failedCount: failed.length,
+          failed,
+        });
       }
 
       if (pathname === '/api/summaries' && req.method === 'GET') {

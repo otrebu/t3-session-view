@@ -630,3 +630,107 @@ describe('sync and poller', () => {
     assert.equal(readsAfter, 1, 'cached senderThreadId should not be re-fetched on later polls');
   });
 });
+
+describe('threadBatchAction', () => {
+  const organizeCalls = () => mock.calls.filter((c) => c.name === 't3_thread_organize');
+  const sweepsOf = (envId) => mock.calls.filter((c) => c.name === 't3_project_list' && c.environmentId === envId).length;
+
+  test('settle, archive and settle_archive each call t3_thread_organize per target', async () => {
+    const ctx = await newClient();
+    const settle = await ctx.client.threadBatchAction({ action: 'settle', targets: [{ threadId: 'thread-a' }, { threadId: 'thread-b' }] });
+    assert.deepEqual(settle, {
+      ok: true,
+      action: 'settle',
+      succeeded: [{ environmentId: null, threadId: 'thread-a' }, { environmentId: null, threadId: 'thread-b' }],
+      failed: [],
+    });
+    assert.deepEqual(organizeCalls().map((c) => c.args).sort((x, y) => x.threadId.localeCompare(y.threadId)), [
+      { action: 'settle', threadId: 'thread-a' },
+      { action: 'settle', threadId: 'thread-b' },
+    ]);
+    assert.equal(mock.thread('env-local-1', 'thread-a').settled, true);
+
+    mock.calls.length = 0;
+    const archive = await ctx.client.threadBatchAction({ action: 'archive', targets: [{ environmentId: 'env-remote-1', threadId: 'thread-r1' }] });
+    assert.equal(archive.ok, true);
+    assert.deepEqual(archive.succeeded, [{ environmentId: 'env-remote-1', threadId: 'thread-r1' }]);
+    assert.deepEqual(organizeCalls().map((c) => c.args), [{ action: 'archive', threadId: 'thread-r1', environmentId: 'env-remote-1' }]);
+    assert.ok(mock.thread('env-remote-1', 'thread-r1').archivedAt);
+
+    mock.calls.length = 0;
+    const both = await ctx.client.threadBatchAction({ action: 'settle_archive', targets: [{ environmentId: 'env-local-1', threadId: 'thread-c' }] });
+    assert.equal(both.ok, true);
+    // The local machine's own id is echoed back but never sent to T3.
+    assert.deepEqual(both.succeeded, [{ environmentId: 'env-local-1', threadId: 'thread-c' }]);
+    assert.deepEqual(organizeCalls().map((c) => c.args), [
+      { action: 'settle', threadId: 'thread-c' },
+      { action: 'archive', threadId: 'thread-c' },
+    ]);
+    assert.ok(mock.thread('env-local-1', 'thread-c').archivedAt);
+  });
+
+  test('dedupes targets and validates before any call', async () => {
+    const ctx = await newClient();
+    const out = await ctx.client.threadBatchAction({
+      action: 'settle',
+      targets: [{ threadId: 'thread-a' }, { threadId: 'thread-a' }, { environmentId: 'env-remote-1', threadId: 'thread-r1' }, { environmentId: 'env-remote-1', threadId: 'thread-r1' }],
+    });
+    assert.equal(out.succeeded.length, 2);
+    assert.equal(organizeCalls().length, 2);
+
+    mock.calls.length = 0;
+    const bad = [
+      { action: 'pin', targets: [{ threadId: 'thread-a' }] },
+      { action: 'settle', targets: [] },
+      { action: 'settle', targets: 'thread-a' },
+      { action: 'archive', targets: [{ threadId: 'thread-a' }, { threadId: '' }] },
+      { action: 'archive', targets: Array.from({ length: 501 }, (_, i) => ({ threadId: `t-${i}` })) },
+    ];
+    for (const input of bad) await assert.rejects(ctx.client.threadBatchAction(input), { code: 'bad_request' });
+    assert.equal(mock.calls.length, 0);
+  });
+
+  test('one failing target does not stop the rest, and settle failure skips its archive', async () => {
+    const ctx = await newClient();
+    mock.setTool('t3_thread_organize', (args) => {
+      if (args.threadId === 'thread-b') throw new Error('boom');
+      return { ok: true, threadId: args.threadId, action: args.action };
+    });
+    const out = await ctx.client.threadBatchAction({
+      action: 'settle_archive',
+      targets: [{ threadId: 'thread-a' }, { threadId: 'thread-b' }, { threadId: 'thread-c' }],
+    });
+    assert.equal(out.ok, false);
+    assert.deepEqual(out.succeeded.map((t) => t.threadId).sort(), ['thread-a', 'thread-c']);
+    assert.equal(out.failed.length, 1);
+    assert.equal(out.failed[0].threadId, 'thread-b');
+    assert.match(out.failed[0].error, /boom/);
+    assert.deepEqual(organizeCalls().filter((c) => c.args.threadId === 'thread-b').map((c) => c.args.action), ['settle']);
+  });
+
+  test('needs_auth aborts the batch and rethrows', async () => {
+    const ctx = await newClient({ withToken: false });
+    await assert.rejects(ctx.client.threadBatchAction({ action: 'settle', targets: [{ threadId: 'thread-a' }] }), { code: 'needs_auth' });
+  });
+
+  test('refreshes each machine with a success once, and none whose targets all failed', async () => {
+    const ctx = await newClient();
+    await ctx.client.syncNow();
+    mock.calls.length = 0;
+    const out = await ctx.client.threadBatchAction({
+      action: 'settle',
+      targets: [
+        { threadId: 'thread-a' },
+        { environmentId: 'env-local-1', threadId: 'thread-b' },
+        { environmentId: 'env-remote-1', threadId: 'missing-remote' },
+      ],
+    });
+    assert.equal(out.succeeded.length, 2);
+    assert.equal(out.failed.length, 1);
+    await waitFor(() => sweepsOf(undefined) >= 1, { message: 'local refresh' });
+    await sleep(80);
+    assert.equal(sweepsOf(undefined), 1, 'local refreshed once for both spellings of its id');
+    assert.equal(sweepsOf('env-remote-1'), 0, 'machine with only failures is not refreshed');
+    assert.equal(ctx.envEvents.at(-1).meta.reason, 'action');
+  });
+});

@@ -10,6 +10,7 @@ A lightweight, zero-dependency local web app for watching and steering **T3 Code
 - **Live data, LLM-free**: an MCP client polls T3 Code for every machine, and an optional push feed makes the local machine instant
 - **Touch controls**: in Graph, drag to pan, pinch to zoom, double-tap a node to fit its branch (again to fit all), double-tap empty canvas to fit all (again to zoom in there), and two-finger tap to fit all. In every view, long-press a thread for its actions.
 - **Thread actions** (right-click, long-press, or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
+- **Bulk actions**: right-click or long-press a project, or open the menu of a thread with children, to settle, archive, or settle & archive all of them at once. A confirm step skips running/waiting threads unless you include them.
 - **Open links** in the connection menu selects Desktop, Web, or Host. Phones default to Web.
 - **Fast filtering** (`Live` / `Active` / `All`, a compact `Filters` popover (`f`) for Subagents, Machine, Status and Recency, and `/` search)
 - **WebMCP tool registry** (`navigator.modelContext` when available + `window.__webmcp` bridge)
@@ -65,6 +66,7 @@ Everything is behind the status pill at the top left.
 - `POST /api/focus-thread`: focus `{ environmentId, threadId }` in T3 Code Desktop
 - `POST /api/thread-show`: latest messages of a thread (Quick Peek)
 - `POST /api/thread-action`: run one control, `{ action, environmentId, threadId, payload }`
+- `POST /api/thread-batch-action`: settle, archive or settle & archive many threads, `{ action: 'settle' | 'archive' | 'settle_archive', targets: [{ environmentId, threadId }] }` (max 500)
 - `GET /api/t3/status` · `POST /api/t3/connect` · `GET /oauth/callback` · `POST /api/t3/feed-connect` · `POST /api/t3/sync`
 
 ## Tests

@@ -314,6 +314,66 @@ test('OAuth PKCE sign-in → live MCP data, controls and Quick Peek on local and
   assert.equal(mcpMock.calls.length, quiet, 'polling pauses with zero tabs');
 });
 
+test('bulk settle / archive: validation, live MCP calls and immediate optimistic tree', async (t) => {
+  const { mcpMock, api, state, thread, signIn, openTab } = await setup(t);
+
+  await api('/api/state', { snapshot: { environments: [{ environmentId: LOCAL, role: 'local', label: 'x', threads: [{ threadId: 'thread-a', title: 'Stale' }] }] } });
+  const early = await api('/api/thread-batch-action', { action: 'settle', targets: [{ environmentId: LOCAL, threadId: 'thread-a' }] });
+  assert.equal(early.status, 401);
+  assert.equal(early.json.code, 'needs_auth');
+
+  await signIn();
+  await openTab();
+  await until(async () => (await state()).snapshot.environments.length === 2 && (await thread(REMOTE, 'thread-r1')), 'both machines loaded');
+
+  const target = (envId, threadId) => ({ environmentId: envId, threadId });
+  assert.equal((await api('/api/thread-batch-action', { action: 'pin', targets: [target(LOCAL, 'thread-a')] })).status, 400);
+  assert.equal((await api('/api/thread-batch-action', { action: 'settle', targets: [] })).status, 400);
+  assert.equal((await api('/api/thread-batch-action', { action: 'settle' })).status, 400);
+  assert.equal((await api('/api/thread-batch-action', { action: 'settle', targets: [{ environmentId: LOCAL }] })).status, 400);
+  const tooMany = Array.from({ length: 501 }, (_, i) => target(LOCAL, `t-${i}`));
+  assert.equal((await api('/api/thread-batch-action', { action: 'archive', targets: tooMany })).status, 400);
+  assert.equal((await api('/api/thread-batch-action', { action: 'archive', targets: [target(LOCAL, 'nope')] })).status, 404);
+
+  mcpMock.calls.length = 0;
+  const settle = await api('/api/thread-batch-action', { action: 'settle', targets: [target(LOCAL, 'thread-a')] });
+  assert.equal(settle.status, 200);
+  assert.deepEqual(settle.json, { ok: true, action: 'settle', succeededCount: 1, failedCount: 0, failed: [] });
+  assert.deepEqual(mcpMock.calls.filter((c) => c.name === 't3_thread_organize').map((c) => c.args), [{ action: 'settle', threadId: 'thread-a' }]);
+  assert.equal((await thread(LOCAL, 'thread-a')).settled, true, 'settled at once, before any poll');
+
+  mcpMock.calls.length = 0;
+  const both = await api('/api/thread-batch-action', {
+    action: 'settle_archive',
+    targets: [target(LOCAL, 'thread-b'), target(REMOTE, 'thread-r1'), target(LOCAL, 'nope')],
+  });
+  assert.equal(both.status, 200);
+  assert.equal(both.json.ok, false);
+  assert.deepEqual([both.json.succeededCount, both.json.failedCount], [2, 1]);
+  assert.equal(both.json.failed[0].threadId, 'nope');
+  const organize = mcpMock.calls.filter((c) => c.name === 't3_thread_organize').map((c) => [c.args.threadId, c.args.action, c.args.environmentId]);
+  assert.deepEqual(organize.filter((c) => c[0] === 'thread-b'), [['thread-b', 'settle', undefined], ['thread-b', 'archive', undefined]]);
+  assert.deepEqual(organize.filter((c) => c[0] === 'thread-r1'), [['thread-r1', 'settle', REMOTE], ['thread-r1', 'archive', REMOTE]]);
+  assert.equal(await thread(LOCAL, 'thread-b'), undefined, 'archived threads leave the tree at once');
+  assert.equal(await thread(REMOTE, 'thread-r1'), undefined);
+  assert.ok(mcpMock.thread(REMOTE, 'thread-r1').archivedAt);
+
+  // T3 accepts but its data has not caught up: the optimistic layer alone hides the thread.
+  mcpMock.setTool('t3_thread_organize', (args) => ({ ok: true, threadId: args.threadId, action: args.action }));
+  const accepted = await api('/api/thread-batch-action', { action: 'archive', targets: [target(LOCAL, 'thread-c')] });
+  assert.equal(accepted.json.succeededCount, 1);
+  assert.equal(mcpMock.thread(LOCAL, 'thread-c').archivedAt, null);
+  assert.equal(await thread(LOCAL, 'thread-c'), undefined);
+
+  // A target T3 rejects is reported, and not removed from the tree.
+  mcpMock.setTool('t3_thread_organize', () => { throw new Error('refused'); });
+  const refused = await api('/api/thread-batch-action', { action: 'archive', targets: [target(LOCAL, 'thread-a')] });
+  assert.equal(refused.status, 200);
+  assert.deepEqual([refused.json.ok, refused.json.succeededCount, refused.json.failedCount], [false, 0, 1]);
+  assert.match(refused.json.failed[0].error, /refused/);
+  assert.ok(await thread(LOCAL, 'thread-a'));
+});
+
 test('Stage 2 push: Chunk/Ack, delta reduction, and automatic fallback to MCP polling', async (t) => {
   const ctx = await setup(t);
   const { mcpMock, shellMock, shellOptions, dataDir, api, state, thread, signIn, openTab, sse, localFastPolls, feedTokensIssued } = ctx;

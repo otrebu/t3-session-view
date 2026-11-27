@@ -1305,6 +1305,8 @@ export default {
           });
         } else if (node.kind === 'project') {
           el.className = `v2-node v2-node--project${node.collapsed ? ' v2-node--collapsed' : ''}`;
+          el.dataset.projectId = node.project.id;
+          el.dataset.envId = node.env.environmentId;
           el.title = `${node.project.workspaceRoot || node.project.title}\nClick to zoom to project`;
 
           const top = document.createElement('div');

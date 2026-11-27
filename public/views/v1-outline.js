@@ -1002,6 +1002,8 @@ export default {
             projRow.setAttribute('aria-level', '1');
             projRow.setAttribute('aria-expanded', String(!projCollapsed));
             projRow.dataset.key = proj.key;
+            projRow.dataset.projectId = proj.id;
+            projRow.dataset.envId = envModel.env.environmentId;
             if (proj.workspaceRoot) projRow.title = proj.workspaceRoot;
 
             const slot = document.createElement('span');

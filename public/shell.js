@@ -617,8 +617,10 @@ liveSync.addEventListener('click', async () => {
 
 // Modal helpers (Quick Peek, Send Message, Rename)
 let resolvePrompt = null;
+let modalBusy = false; // a bulk action is running: Escape and backdrop clicks must not close it
 
 function closeModal(value = null) {
+  if (modalBusy) return;
   modalBackdrop.hidden = true;
   modalCard.classList.remove('is-summary');
   modalCard.innerHTML = '';
@@ -1061,6 +1063,258 @@ async function runThreadAction(thread, action, payload = {}) {
   }
 }
 
+// Bulk Settle / Archive for a project or a thread and its children.
+// Everything is read from the unfiltered snapshot, so hidden (settled, filtered) threads count too.
+const UNASSIGNED_PROJECT = '__unassigned__';
+const BATCH_VERB = { settle: 'Settle', archive: 'Archive', settle_archive: 'Settle & archive' };
+const BATCH_DONE = { settle: 'Settled', archive: 'Archived', settle_archive: 'Settled & archived' };
+
+const threadKeyOf = (envId, threadId) => `${envId}::${threadId}`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Children of every thread, keyed by env + thread id: local parentThreadId and cross-machine delegatedFrom. */
+function buildChildIndex() {
+  const byParent = new Map();
+  for (const t of getAllThreads()) {
+    const envId = t._env.environmentId;
+    const parents = new Set();
+    if (t.parentThreadId && t.parentThreadId !== t.threadId) parents.add(threadKeyOf(envId, t.parentThreadId));
+    if (t.delegatedFrom?.threadId) parents.add(threadKeyOf(t.delegatedFrom.environmentId || envId, t.delegatedFrom.threadId));
+    for (const pk of parents) {
+      if (!byParent.has(pk)) byParent.set(pk, []);
+      byParent.get(pk).push(t);
+    }
+  }
+  return byParent;
+}
+
+/** The given threads plus all their descendants, each once (cycle-safe). */
+function withDescendants(roots) {
+  const byParent = buildChildIndex();
+  const seen = new Set();
+  const out = [];
+  const queue = [];
+  for (const t of roots) {
+    const key = threadKeyOf(t._env.environmentId, t.threadId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+    queue.push(key);
+  }
+  while (queue.length) {
+    for (const ch of byParent.get(queue.shift()) || []) {
+      const key = threadKeyOf(ch._env.environmentId, ch.threadId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(ch);
+      queue.push(key);
+    }
+  }
+  return out;
+}
+
+function collectSubtreeThreads(envId, threadId) {
+  const root = findThreadByIds(envId, threadId);
+  return root ? withDescendants([root]) : [];
+}
+
+function collectProjectThreads(envId, projectId) {
+  const roots = getAllThreads().filter((t) => {
+    if (t._env.environmentId !== envId) return false;
+    return projectId === UNASSIGNED_PROJECT ? !t.projectId : t.projectId === projectId;
+  });
+  return withDescendants(roots);
+}
+
+function batchTargetsFor(action, threads) {
+  return action === 'settle' ? threads.filter((t) => !t.settled) : threads;
+}
+
+function describeThreadMix(list) {
+  const subs = list.filter(isSubagentThread).length;
+  const parents = list.length - subs;
+  if (!subs) return plural(list.length, 'thread');
+  const mix = parents ? `${plural(parents, 'parent')} · ${plural(subs, 'subagent')}` : plural(subs, 'subagent');
+  return `${plural(list.length, 'thread')} (${mix})`;
+}
+
+function bulkMenuItems(threads, labels) {
+  const unsettled = threads.filter((t) => !t.settled).length;
+  return [
+    ...(unsettled > 0 ? [{ id: 'bulk-settle', label: `${labels.settle} (${unsettled})`, tag: 'live', live: true }] : []),
+    { id: 'bulk-archive', label: `${labels.archive} (${threads.length})`, tag: 'live', live: true, danger: true },
+    { id: 'bulk-settle_archive', label: `${labels.settleArchive} (${threads.length})`, tag: 'live', live: true, danger: true },
+  ];
+}
+
+/**
+ * Confirm a bulk action. Live threads are skipped unless the user ticks the box.
+ * `scope` is { title, subtitle }; `threads` is the full candidate set (already filtered for the action).
+ */
+function openBatchConfirmModal({ action, scope, threads }) {
+  const verb = BATCH_VERB[action];
+  const keys = threads.map((t) => [t._env.environmentId, t.threadId]);
+  const liveThreads = threads.filter((t) => isLiveStatus(t.status));
+  const liveStatuses = [...new Set(liveThreads.map((t) => t.status))].join('/');
+  const danger = action !== 'settle';
+
+  modalCard.classList.remove('is-summary');
+  openSummaryThread = null;
+  modalCard.innerHTML = `
+    <div class="modal-head">
+      <span class="modal-title">${escHtml(`${verb} · ${scope.title}`)}</span>
+      <button class="modal-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="batch-scope">${escHtml(scope.subtitle)}</div>
+      <div class="batch-summary" id="b-sum"></div>
+      ${action === 'settle_archive' ? '<div class="batch-note">Each thread is settled, then archived.</div>' : ''}
+      ${liveThreads.length
+        ? `<div class="batch-live" id="b-live-note"></div>
+           <label class="batch-include"><input type="checkbox" id="b-live" /> ${escHtml(`Include ${plural(liveThreads.length, 'live thread')}`)}</label>`
+        : ''}
+    </div>
+    <div class="modal-foot">
+      <button class="modal-btn" type="button" id="b-cancel">Cancel</button>
+      <button class="modal-btn ${danger ? 'danger' : 'primary'}" type="button" id="b-ok"></button>
+    </div>`;
+  modalBackdrop.hidden = false;
+
+  const sumEl = modalCard.querySelector('#b-sum');
+  const okBtn = modalCard.querySelector('#b-ok');
+  const cancelBtn = modalCard.querySelector('#b-cancel');
+  const liveBox = modalCard.querySelector('#b-live');
+  const liveNote = modalCard.querySelector('#b-live-note');
+
+  // Status can change while the modal is open, so the final set is re-read from the current snapshot.
+  const effectiveTargets = () => {
+    const includeLive = Boolean(liveBox?.checked);
+    const out = [];
+    for (const [envId, threadId] of keys) {
+      const t = findThreadByIds(envId, threadId);
+      if (!t) continue;
+      if (action === 'settle' && t.settled) continue;
+      if (!includeLive && isLiveStatus(t.status)) continue;
+      out.push(t);
+    }
+    return out;
+  };
+  const sync = () => {
+    const list = effectiveTargets();
+    sumEl.textContent = list.length ? describeThreadMix(list) : 'Nothing to do';
+    okBtn.textContent = `${verb} ${plural(list.length, 'thread')}`;
+    okBtn.disabled = list.length === 0;
+    if (liveNote) {
+      liveNote.textContent = `${plural(liveThreads.length, 'live thread')} (${liveStatuses}) will be ${liveBox.checked ? 'included' : 'skipped'}`;
+    }
+  };
+  sync();
+  liveBox?.addEventListener('change', sync);
+  modalCard.querySelector('.modal-close').addEventListener('click', () => closeModal());
+  cancelBtn.addEventListener('click', () => closeModal());
+  okBtn.addEventListener('click', async () => {
+    if (modalBusy) return;
+    const list = effectiveTargets();
+    if (!list.length) return sync();
+    modalBusy = true;
+    for (const b of modalCard.querySelectorAll('button, input')) b.disabled = true;
+    okBtn.textContent = 'Working…';
+    let message;
+    try {
+      const ordered = action === 'settle' ? list : [...list].reverse();
+      const data = await postJson('/api/thread-batch-action', {
+        action,
+        targets: ordered.map((t) => ({ environmentId: t._env.environmentId, threadId: t.threadId })),
+      });
+      const done = data.succeededCount || 0;
+      const failed = data.failedCount || 0;
+      if (!failed) message = `${BATCH_DONE[action]} ${plural(done, 'thread')}`;
+      else if (!done) message = `${verb} failed for ${plural(failed, 'thread')}: ${data.failed?.[0]?.error || 'error'}`;
+      else message = `${BATCH_DONE[action]} ${done} of ${plural(done + failed, 'thread')} · ${failed} failed`;
+    } catch (err) {
+      message = `Error: ${err.message}`;
+    } finally {
+      modalBusy = false;
+      closeModal();
+    }
+    showToast(message);
+  });
+  okBtn.focus();
+}
+
+function confirmBulk(action, scope, threads) {
+  const targets = batchTargetsFor(action, threads);
+  if (!targets.length) return showToast('Nothing to do');
+  openBatchConfirmModal({ action, scope, threads: targets });
+}
+
+function findProject(envId, projectId) {
+  const env = (state.snapshot?.environments || []).find((e) => e.environmentId === envId) || null;
+  if (!env) return null;
+  const proj = (env.projects || []).find((p) => p.id === projectId);
+  const title = proj ? proj.title : 'Unassigned';
+  return { env, id: projectId, title: title || 'Project' };
+}
+
+function openProjectCtxMenu(x, y, envId, projectId) {
+  const project = findProject(envId, projectId);
+  if (!project) return;
+  const threads = collectProjectThreads(envId, projectId);
+  const active = threads.filter((t) => !t.settled).length;
+  const alias = state.environmentAliases[envId] || project.env.label || envId;
+  const items = threads.length
+    ? bulkMenuItems(threads, { settle: 'Settle all threads', archive: 'Archive all threads', settleArchive: 'Settle & archive all' })
+    : [];
+  const scope = { title: project.title, subtitle: `Project on ${alias}` };
+  renderCtxMenu(x, y, {
+    title: project.title,
+    sub: `${alias} · ${plural(threads.length, 'thread')} (${active} active)`,
+    items: items.length ? items : [{ id: 'none', label: 'No threads in this project', disabled: true }],
+  });
+  ctxMenu.onclick = (ev) => {
+    ev.stopPropagation();
+    const btn = ev.target.closest('[data-ctx]');
+    if (!btn || btn.disabled) return;
+    closeCtxMenu();
+    const action = btn.dataset.ctx.replace(/^bulk-/, '');
+    if (BATCH_VERB[action]) confirmBulk(action, scope, collectProjectThreads(envId, projectId));
+  };
+}
+
+function ctxItemsHtml(items) {
+  return items
+    .map((it) =>
+      it.sep
+        ? '<div class="ctx-sep"></div>'
+        : `<button class="ctx-item${it.danger ? ' danger' : ''}" type="button" role="menuitem" data-ctx="${escHtml(it.id)}"${it.disabled ? ' disabled' : ''}>
+             <span>${escHtml(it.label)}</span>
+             ${it.tag ? `<span class="ctx-tag${it.live ? ' live' : ''}">${escHtml(it.tag)}</span>` : ''}
+           </button>`
+    )
+    .join('');
+}
+
+function renderCtxMenu(x, y, { title, sub, items }) {
+  ctxMenu.innerHTML = `
+    <div class="ctx-head">
+      <div class="ctx-title">${escHtml(title)}</div>
+      <div class="ctx-sub">${escHtml(sub)}</div>
+    </div>
+    ${ctxItemsHtml(items)}
+  `;
+  positionCtxMenu(x, y);
+}
+
+function positionCtxMenu(x, y) {
+  ctxMenu.hidden = false;
+  ctxMenu.scrollTop = 0;
+  const rect = ctxMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  ctxMenu.style.setProperty('--menu-x', `${Math.max(8, left)}px`);
+  ctxMenu.style.setProperty('--menu-y', `${Math.max(8, top)}px`);
+}
+
 // Right-Click Context Menu (works across Outline, Graph & Columns)
 function closeCtxMenu() {
   ctxMenu.hidden = true;
@@ -1077,6 +1331,7 @@ function openCtxMenu(x, y, thread) {
   const isSub = isSubagentThread(thread);
   const isLive = isLiveStatus(thread.status);
   const alias = state.environmentAliases[thread._env.environmentId] || thread._env.label;
+  const subtree = collectSubtreeThreads(thread._env.environmentId, thread.threadId);
   const t3Url = `t3code://threads/${encodeURIComponent(thread._env.environmentId)}/${encodeURIComponent(thread.threadId)}`;
   const mdLink = `[${thread.title}](t3-thread://v2/${thread._env.environmentId}/${thread.threadId})`;
   // Every control is a direct T3 MCP call, local or linked remote.
@@ -1116,6 +1371,13 @@ function openCtxMenu(x, y, thread) {
     { id: 'regenerate_title', label: 'Auto-rename', tag: modeTag, live: true },
     ...(isLive ? [{ id: 'interrupt', label: 'Interrupt run', tag: modeTag, live: true, danger: true }] : []),
     { id: 'archive', label: 'Archive', tag: modeTag, live: true, danger: true },
+    ...(subtree.length > 1
+      ? [{ sep: true }, ...bulkMenuItems(subtree, {
+          settle: 'Settle thread & children',
+          archive: 'Archive thread & children',
+          settleArchive: 'Settle & archive all',
+        })]
+      : []),
     { sep: true },
     { id: 'copy-url', label: 'Copy t3code:// link' },
     { id: 'copy-md', label: 'Copy Chat Markdown link' },
@@ -1127,25 +1389,9 @@ function openCtxMenu(x, y, thread) {
       <div class="ctx-title">${escHtml(thread.title)}</div>
       <div class="ctx-sub">${escHtml(alias)} · ${escHtml(thread.status || 'idle')}${isSub ? ' · subagent' : ''}${flags.length ? ` · ${escHtml(flags.join(' · '))}` : ''}</div>
     </div>
-    ${items
-      .map((it) =>
-        it.sep
-          ? '<div class="ctx-sep"></div>'
-          : `<button class="ctx-item${it.danger ? ' danger' : ''}" type="button" role="menuitem" data-ctx="${escHtml(it.id)}">
-               <span>${escHtml(it.label)}</span>
-               ${it.tag ? `<span class="ctx-tag${it.live ? ' live' : ''}">${escHtml(it.tag)}</span>` : ''}
-             </button>`
-      )
-      .join('')}
+    ${ctxItemsHtml(items)}
   `;
-
-  ctxMenu.hidden = false;
-  ctxMenu.scrollTop = 0;
-  const rect = ctxMenu.getBoundingClientRect();
-  const left = Math.min(x, window.innerWidth - rect.width - 8);
-  const top = Math.min(y, window.innerHeight - rect.height - 8);
-  ctxMenu.style.setProperty('--menu-x', `${Math.max(8, left)}px`);
-  ctxMenu.style.setProperty('--menu-y', `${Math.max(8, top)}px`);
+  positionCtxMenu(x, y);
 
   ctxMenu.onclick = async (ev) => {
     ev.stopPropagation();
@@ -1197,6 +1443,12 @@ function openCtxMenu(x, y, thread) {
     } else if (cmd === 'copy-id') {
       await navigator.clipboard?.writeText(thread.threadId);
       showToast('Copied Thread ID');
+    } else if (cmd.startsWith('bulk-')) {
+      const others = subtree.length - 1;
+      confirmBulk(cmd.slice(5), {
+        title: thread.title,
+        subtitle: `This thread and ${plural(others, 'descendant')} on ${alias}`,
+      }, collectSubtreeThreads(thread._env.environmentId, thread.threadId));
     } else {
       await runThreadAction(thread, cmd);
     }
@@ -1224,9 +1476,22 @@ function openThreadMenu(thread, x, y) {
   openCtxMenu(x, y, thread);
 }
 
+function openProjectMenu(envId, projectId, x, y) {
+  if (!filterPop.hidden) setPopOpen(false);
+  if (!livePop.hidden) setLivePopOpen(false);
+  openProjectCtxMenu(x, y, envId, projectId);
+}
+
 function showThreadMenu(e, x, y) {
   const el = e.target.closest('[data-thread-id]');
-  if (!el) return;
+  if (!el) {
+    const projEl = e.target.closest('[data-project-id]');
+    if (!projEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openProjectMenu(projEl.dataset.envId, projEl.dataset.projectId, x, y);
+    return;
+  }
   const thread = findThreadByIds(el.dataset.envId, el.dataset.threadId);
   if (!thread) return;
   e.preventDefault();
@@ -1241,7 +1506,7 @@ function showThreadMenu(e, x, y) {
 const LONG_PRESS_MS = 450;
 const LONG_PRESS_SLOP = 10;
 const touchPointers = new Set();
-let longPress = null; // { pointerId, x, y, envId, threadId, timer, fired }
+let longPress = null; // { pointerId, x, y, envId, threadId | projectId, timer, fired }
 let swallowClickUntil = 0;
 
 function cancelLongPress() {
@@ -1253,12 +1518,18 @@ function cancelLongPress() {
 // Tells the active view a long-press took over, so the Graph stops panning under the sheet.
 function announceLongPress(lp) {
   stage.dispatchEvent(new CustomEvent('t3:thread-longpress', {
-    detail: { environmentId: lp.envId, threadId: lp.threadId },
+    detail: { environmentId: lp.envId, threadId: lp.threadId, projectId: lp.projectId || null },
   }));
 }
 
 function fireLongPress(lp) {
   lp.fired = true;
+  if (lp.projectId) {
+    announceLongPress(lp);
+    try { navigator.vibrate?.(8); } catch { /* haptics are optional */ }
+    openProjectMenu(lp.envId, lp.projectId, lp.x, lp.y);
+    return;
+  }
   const thread = findThreadByIds(lp.envId, lp.threadId);
   if (!thread) return;
   announceLongPress(lp);
@@ -1272,14 +1543,20 @@ stage.addEventListener('pointerdown', (e) => {
   touchPointers.add(e.pointerId);
   cancelLongPress();
   if (touchPointers.size > 1) return;
-  const el = e.target.closest('[data-thread-id]');
-  if (!el || e.target.closest('button, a, input, textarea, select')) return;
+  const threadEl = e.target.closest('[data-thread-id]');
+  const projEl = threadEl ? null : e.target.closest('[data-project-id]');
+  const el = threadEl || projEl;
+  if (!el) return;
+  // A Columns project row is itself a <button>; any other control inside a row keeps its own tap.
+  const control = e.target.closest('button, a, input, textarea, select');
+  if (control && !(projEl && control === projEl)) return;
   const lp = {
     pointerId: e.pointerId,
     x: e.clientX,
     y: e.clientY,
     envId: el.dataset.envId,
-    threadId: el.dataset.threadId,
+    threadId: threadEl ? el.dataset.threadId : null,
+    projectId: projEl ? el.dataset.projectId : null,
     fired: false,
     timer: 0,
   };
@@ -1492,6 +1769,63 @@ webmcp.registerTool({
     const found = getAllThreads().find((t) => t.threadId === threadId);
     if (!found) throw new Error(`Thread not found: ${threadId}`);
     return await runThreadAction(found, action, payload);
+  },
+});
+
+webmcp.registerTool({
+  name: 'batch_thread_action',
+  description: 'Settle, archive, or settle & archive many threads in one live T3 Code call: explicit targets, every thread of a project, or a thread and all its children. Live (running/waiting) threads are skipped unless includeLive is true.',
+  inputSchema: {
+    type: 'object',
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['settle', 'archive', 'settle_archive'] },
+      targets: {
+        type: 'array',
+        maxItems: 500,
+        description: 'Explicit threads (used instead of scope); environmentId is looked up when omitted',
+        items: { type: 'object', required: ['threadId'], properties: { threadId: { type: 'string' }, environmentId: { type: 'string' } } },
+      },
+      scope: { type: 'string', enum: ['thread', 'project'] },
+      threadId: { type: 'string', description: 'scope=thread: the parent thread' },
+      projectId: { type: 'string', description: 'scope=project: the project id (or __unassigned__)' },
+      environmentId: { type: 'string', description: 'Machine; required for scope=project when several machines share the project id' },
+      includeLive: { type: 'boolean', description: 'Also act on running/waiting threads (default false)' },
+    },
+  },
+  execute: async ({ action, targets: explicit, scope, threadId, projectId, environmentId, includeLive = false } = {}) => {
+    if (!BATCH_VERB[action]) throw new Error(`Unsupported action: ${action}`);
+    let threads;
+    if (Array.isArray(explicit) && explicit.length) {
+      threads = explicit.map((t) => {
+        const found = findThreadByIds(t?.environmentId, t?.threadId);
+        if (!found) throw new Error(`Thread not found: ${t?.threadId}`);
+        return found;
+      });
+    } else if (scope === 'thread') {
+      const found = getAllThreads().find((t) => t.threadId === threadId && (!environmentId || t._env.environmentId === environmentId));
+      if (!found) throw new Error(`Thread not found: ${threadId}`);
+      threads = collectSubtreeThreads(found._env.environmentId, found.threadId);
+    } else if (scope === 'project') {
+      const owners = (state.snapshot?.environments || []).filter((env) =>
+        (!environmentId || env.environmentId === environmentId) &&
+        ((env.projects || []).some((p) => p.id === projectId) ||
+          (env.threads || []).some((t) => (projectId === UNASSIGNED_PROJECT ? !t.projectId : t.projectId === projectId))));
+      if (!owners.length) throw new Error(`Project not found: ${projectId}`);
+      if (owners.length > 1) throw new Error('Several machines have this project; pass environmentId.');
+      threads = collectProjectThreads(owners[0].environmentId, projectId);
+    } else {
+      throw new Error(`Unsupported scope: ${scope}`);
+    }
+    const candidates = batchTargetsFor(action, threads);
+    const targets = includeLive ? candidates : candidates.filter((t) => !isLiveStatus(t.status));
+    const skippedLive = candidates.length - targets.length;
+    if (!targets.length) return { ok: true, action, succeededCount: 0, failedCount: 0, failed: [], skippedLive };
+    const data = await postJson('/api/thread-batch-action', {
+      action,
+      targets: targets.map((t) => ({ environmentId: t._env.environmentId, threadId: t.threadId })),
+    });
+    return { ...data, skippedLive };
   },
 });
 

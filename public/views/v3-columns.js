@@ -305,6 +305,7 @@ function buildModel(data) {
       const item = {
         scopeId,
         kind: 'project',
+        projectId: p.id,
         title: p.title,
         environmentId: env.environmentId,
         envLabel: env.label,
@@ -642,6 +643,10 @@ export default {
         item.count === 0 ? ' is-empty' : ''
       }`;
       btn.dataset.scopeId = item.scopeId;
+      if (item.kind === 'project') {
+        btn.dataset.projectId = item.projectId;
+        btn.dataset.envId = item.environmentId;
+      }
       btn.setAttribute('role', 'option');
       btn.setAttribute('aria-selected', String(isSelected));
 
