@@ -1,15 +1,17 @@
 # T3 Session View
 
-A lightweight, zero-dependency local web app for watching and steering **T3 Code** sessions across your local machine and linked remote machines. It talks to T3 Code directly, with no agent or LLM in the loop, and has **WebMCP** built in.
+A lightweight, zero-dependency local web app for watching and steering **T3 Code** sessions across your local machine and linked remote machines. Normal viewing and session controls talk to T3 Code directly with no agent or LLM in the loop, with optional on-demand AI summaries and built-in **WebMCP** support.
 
 ## Features
 
-<!-- Session views, thread controls and link modes in public/shell.js and public/views/ -->
+<!-- Session views, thread controls, summaries and link modes in public/shell.js and public/views/ -->
 
 - **3 switchable tree views** (`1` Outline · `2` Spatial Graph · `3` Finder Miller Columns)
 - **Live data, LLM-free**: an MCP client polls T3 Code for every machine, and an optional push feed makes the local machine instant
-- **Touch controls**: in Graph, drag to pan, pinch to zoom, double-tap a node to fit its branch (again to fit all), double-tap empty canvas to fit all (again to zoom in there), and two-finger tap to fit all. In every view, long-press a thread for its actions.
-- **Thread actions** (right-click, long-press, or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
+- **Clean subagent trees**: finished subagents collapse and dim under one expandable toggle in all 3 views, while running, failed, pinned, and independently launched/forked threads stay visible
+- **On-demand status summaries** (`s` to view/generate · `Shift+s` to force refresh, or via the thread menu): summarizes a hovered/selected thread and its children into a progress-bar breakdown using a single reusable, auto-archived Scratch side-chat (`claudeAgent` / `claude-haiku-5-5`, low effort), cached locally in `data/summaries.json`
+- **Touch & graph controls**: in Graph, drag to pan, pinch to zoom, hover-dwell loupe on nodes, double-tap a node to fit its branch (again to fit all), double-tap empty canvas to fit all (again to zoom in there), and two-finger tap to fit all. In every view, long-press a thread for its actions.
+- **Thread actions** (right-click, long-press, or tap ⋯) let you settle, pin, snooze, mark unread, rename, auto-rename, summarize, interrupt, archive, send a message, and use Quick Peek to read the latest messages, on local and remote threads alike
 - **Bulk actions**: right-click or long-press a project, or open the menu of a thread with children, to settle, archive, or settle & archive all of them at once. A confirm step skips running/waiting threads unless you include them.
 - **Open links** in the connection menu selects Desktop, Web, or Host. Phones default to Web.
 - **Fast filtering** (`Live` / `Active` / `All`, a compact `Filters` popover (`f`) for Subagents, Machine, Status and Recency, and `/` search)
@@ -26,6 +28,17 @@ npm run dev
 ```
 
 Open `http://localhost:4173/` in T3 Code's Preview pane or a side-by-side browser window.
+
+### Configuration (`config.local.json`)
+
+All fields are optional; defaults are shown in [config.example.json](config.example.json):
+
+- `port` / `host`: server bind address (strictly loopback only; default `127.0.0.1:4173` plus `[::1]:4173`)
+- `t3Origin`: pin a specific T3 Code origin instead of auto-reading `~/.t3/userdata/server-runtime.json`
+- `t3BundleId` / `t3Bin`: macOS app bundle ID for deep links and `t3` CLI binary name
+- `environmentAliases`: map T3 Code environment IDs to friendly machine labels
+- `summaryModelSelection`: optional `{ provider, model, options }` override for the on-demand status summarizer (defaults to `claudeAgent` / `claude-haiku-5-5` with `{ effort: "low" }`, falling back to T3's default model)
+- `allowedOrigins`, `allowedHosts`, `allowedTailscaleUsers`: opt-in allowlists for exposing the loopback server behind a reverse proxy such as Tailscale Serve
 
 ### Connect to T3 Code
 
@@ -50,23 +63,26 @@ Everything is behind the status pill at the top left.
 - Polling only runs while at least one browser tab has the page open. With no tab open the server makes no requests.
 - While the push feed is connected, the local fast poll is paused and local rows come from the feed, which also knows about unread threads, pending approvals and titles being regenerated. If the feed drops or T3 Code changes its internal protocol, local polling resumes by itself and the pill falls back to `Live · MCP`.
 - The push feed uses T3 Code's internal WebSocket protocol, which can change between T3 Code releases. The MCP path is the documented one for outside clients and is all you need.
-- "LLM-free" describes this app's own plumbing. `Auto-rename` still asks T3 Code to run its title model, and sending a message starts a turn on that thread.
+- "LLM-free" describes normal viewing and live updates. `Summarize` runs a single fresh-context turn on a hidden Scratch helper thread (auto-archived after use), `Auto-rename` asks T3 Code to run its title model, and sending a message starts a turn on that thread.
 
 ## Privacy and security
 
-- `config.local.json` and everything under `data/` are gitignored: machine IDs, friendly labels, session snapshots, and the two credential files (`data/t3-mcp-token.json`, `data/t3-feed-token.json`, both written with mode `600`).
+- `config.local.json` and everything under `data/` are gitignored: machine IDs, friendly labels, session snapshots, cached summaries (`data/summaries.json`), and the credential files (`data/t3-mcp-token.json`, `data/t3-feed-token.json`, both written with mode `600`).
 - Credentials stay in the Node process. They are never sent to the browser, and T3 Code's `/mcp` endpoint refuses browser-origin requests anyway.
-- The server binds to loopback and refuses API requests whose `Origin` or `Host` is not this page.
+- The server binds strictly to loopback and refuses API requests whose `Origin` or `Host` is not this page (or an explicitly configured `allowedOrigins` / `allowedHosts` entry, plus `allowedTailscaleUsers` when set).
 - To disconnect, delete the credential file and restart; revoke the sessions in T3 Code (`t3 auth session list`) if you want them gone server-side too.
 
 ## Endpoints
+
 - `GET /api/state`: current snapshot, display config and live status
-- `GET /api/events`: Server-Sent Events (`snapshot`, `status`)
+- `GET /api/events`: Server-Sent Events (`snapshot`, `status`, `summaries`)
 - `POST /api/state`: push a snapshot by hand (`{ snapshot }`), useful for demos and tests; live sources overwrite it on their next change
 - `POST /api/focus-thread`: focus `{ environmentId, threadId }` in T3 Code Desktop
 - `POST /api/thread-show`: latest messages of a thread (Quick Peek)
 - `POST /api/thread-action`: run one control, `{ action, environmentId, threadId, payload }`
 - `POST /api/thread-batch-action`: settle, archive or settle & archive many threads, `{ action: 'settle' | 'archive' | 'settle_archive', targets: [{ environmentId, threadId }] }` (max 500)
+- `GET /api/summaries`: list cached thread/overview summaries
+- `POST /api/summarize`: generate or return a cached summary (`{ scope: 'thread' | 'overview', environmentId, threadId, force }`)
 - `GET /api/t3/status` · `POST /api/t3/connect` · `GET /oauth/callback` · `POST /api/t3/feed-connect` · `POST /api/t3/sync`
 
 ## Tests
@@ -76,3 +92,7 @@ npm test
 ```
 
 The tests start mock T3 Code OAuth, MCP and WebSocket servers on random loopback ports. They never contact a real T3 Code server and never create credentials.
+
+## License
+
+[MIT](LICENSE)

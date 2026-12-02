@@ -2,6 +2,7 @@
   "name": "t3-session-view",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Local, LLM-free live interface for T3 Code sessions across machines (MCP + push feed, WebMCP)",
   "scripts": {

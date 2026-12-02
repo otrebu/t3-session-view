@@ -401,7 +401,7 @@ async function mountView(viewId) {
       showToast,
     });
   } catch (err) {
-    stage.innerHTML = `<div style="padding:24px;color:var(--fg-muted);">View <code>${viewId}</code> failed to load: ${err.message}</div>`;
+    stage.innerHTML = `<div style="padding:24px;color:var(--fg-muted);">View <code>${escHtml(viewId)}</code> failed to load: ${escHtml(err.message)}</div>`;
   }
 }
 

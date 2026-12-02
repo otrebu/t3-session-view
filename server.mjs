@@ -263,7 +263,7 @@ export async function startServer(options = {}) {
     clearTimeout(saveTimer);
     saveTimer = null;
     try {
-      fs.writeFileSync(snapshotFile, JSON.stringify(state.snapshot, null, 2));
+      fs.writeFileSync(snapshotFile, JSON.stringify(state.snapshot, null, 2), { mode: 0o600 });
     } catch (err) {
       log.error('Failed to save snapshot:', err.message);
     }
@@ -894,7 +894,7 @@ export async function startServer(options = {}) {
       const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
       const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
       const fullPath = path.join(PUBLIC_DIR, safePath);
-      if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+      if (!fullPath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Not found');
         return;
